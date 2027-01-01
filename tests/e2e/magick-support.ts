@@ -70,14 +70,33 @@ async function nativeDecodeOnce(page: Page, bytes: Uint8Array, mime: string) {
         const bin = atob(b64!);
         const u8 = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-        const bmp = await createImageBitmap(new Blob([u8], { type }), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-        const c = new OffscreenCanvas(bmp.width, bmp.height);
+        const blob = new Blob([u8], { type });
+        // Some WebKit builds reject bitmap decoding options for JPEG. Both
+        // paths still use the browser's own decoder, independent of the codec
+        // under test. Use a DOM canvas so OffscreenCanvas is not required.
+        let source: ImageBitmap | HTMLImageElement;
+        try {
+          source = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+        } catch {
+          const url = URL.createObjectURL(blob);
+          try {
+            source = new Image();
+            source.src = url;
+            await source.decode();
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        }
+        const c = document.createElement('canvas');
+        c.width = source.width;
+        c.height = source.height;
         const g = c.getContext('2d', { colorSpace: 'srgb' })!;
-        g.drawImage(bmp, 0, 0);
-        const d = g.getImageData(0, 0, bmp.width, bmp.height).data;
+        g.drawImage(source, 0, 0);
+        if ('close' in source) source.close();
+        const d = g.getImageData(0, 0, c.width, c.height).data;
         let s = '';
-        for (let i = 0; i < d.length; i += 0x8000) s += String.fromCharCode(...d.subarray(i, i + 0x8000));
-        return { width: bmp.width, height: bmp.height, b64: btoa(s) };
+        for (let i = 0; i < d.length; i += 0x2000) s += String.fromCharCode(...d.subarray(i, i + 0x2000));
+        return { width: c.width, height: c.height, b64: btoa(s) };
       } catch {
         return null;
       }

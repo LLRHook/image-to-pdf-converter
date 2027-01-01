@@ -234,6 +234,21 @@ function fitIcon(img: IMagickImage) {
   img.resize(g);
 }
 
+/**
+ * Animated WebP stores frames as partial updates, and a single frame can sit
+ * on a larger virtual canvas. Ordinary single-frame WebP is already true-colour
+ * and needs no coalesce, avoiding a full duplicate pixel buffer in 32-bit wasm
+ * memory. GIFs always coalesce so palette-indexed frames are promoted to true
+ * colour (keeping 24-bit BMP, 32-bit ICO and RGB PDF output consistent).
+ */
+function needsWebpCoalesce(all: IMagickImageCollection): boolean {
+  if (all.length > 1) return true;
+  const first = all[0];
+  if (!first) return false;
+  const p = first.page;
+  return p.x !== 0 || p.y !== 0 || (p.width > 0 && p.width !== first.width) || (p.height > 0 && p.height !== first.height);
+}
+
 async function convert(req: ConvertRequest, ctx: EngineContext): Promise<ConvertResult> {
   const { from, to } = req;
   if (!isSource(from)) throw new Error(`ImageMagick cannot read ${from}.`);
@@ -285,8 +300,8 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
     }
 
     result = ImageMagick.readCollection(bytes, settings, (all: IMagickImageCollection) => {
-      // Animated sources store frames as partial updates; rebuild whole frames first.
-      if ((src === 'gif' || src === 'webp') && all.length >= 1) all.coalesce();
+      // Rebuild whole true-colour frames: always for GIF (promotes palette), and for animated/offset WebP.
+      if ((src === 'gif' && all.length >= 1) || (src === 'webp' && needsWebpCoalesce(all))) all.coalesce();
 
       let images: IMagickImage[] = [...all];
       if (wantsLargest) {
@@ -294,6 +309,11 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
         images = [best];
       } else if (!keepAllFrames) {
         images = images.slice(0, 1);
+      }
+      // Free discarded frames (e.g. smaller ICO sizes) before transform & encode peak memory.
+      if (images.length < all.length) {
+        const kept = new Set(images);
+        for (const img of all) if (!kept.has(img)) img.dispose();
       }
       for (const img of images) img.autoOrient();
 
@@ -307,7 +327,7 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
         channels: colorChannels(first),
         depth: first.depth,
       });
-      preview(first, ctx);
+      if (req.options.preview !== false) preview(first, ctx);
 
       try {
         if (TRANSFORM_TARGETS.has(to)) {

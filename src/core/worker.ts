@@ -97,15 +97,34 @@ function makeContext(): EngineContext {
 }
 
 self.onmessage = async (e: MessageEvent<ToWorker>) => {
-  if (e.data?.type !== 'run') return;
-  const { job } = e.data;
+  const msg = e.data;
+  if (msg?.type !== 'run' && msg?.type !== 'merge-pdf' && msg?.type !== 'scan-pdf') return;
   try {
+    const ctx = makeContext();
+    if (msg.type === 'scan-pdf') {
+      const { combineScans } = await import('../engines/scans/combine');
+      const output = await combineScans(msg.job, ctx);
+      post({ type: 'done', result: { output, ext: 'pdf', mime: output.type }, at: now() });
+      return;
+    }
+    if (msg.type === 'merge-pdf') {
+      const { mergePdfs } = await import('../engines/mupdf/merge');
+      const result = await mergePdfs(msg.job.inputs, ctx, {
+        paper: msg.job.paper,
+        maxPages: msg.job.maxPages,
+        maxOutputBytes: msg.job.maxOutputBytes,
+      });
+      const output = result.output instanceof Blob ? result.output : new Blob([result.output as Uint8Array<ArrayBuffer>]);
+      post({ type: 'done', result: { ...result, output }, at: now() });
+      return;
+    }
+    const { job } = msg;
     const load = engines[`../engines/${job.engine}/engine.ts`];
     if (!load) throw new Error(`No engine "${job.engine}"`);
     const engine = (await load()).default;
     const result = await engine.convert(
       { input: job.input, name: job.name, from: job.from, to: job.to, options: job.options },
-      makeContext(),
+      ctx,
     );
     // Copy into a Blob: engine output can be a view into wasm memory, which
     // cannot be transferred, and a Blob is cheap to hand back to the page.

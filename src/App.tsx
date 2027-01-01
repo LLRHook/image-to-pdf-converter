@@ -1,13 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { BatchPdf, type BatchItemView, type BatchRunState } from './BatchPdf';
 import { FAMILIES, formatFromExtension, formatInfo, type Family, type FormatId } from './core/formats';
 import { findHop, readableFormats, routesFrom } from './core/registry';
+import type { PdfPaper } from './core/types';
 import type { Route } from './core/graph';
+import {
+  batchSizeError,
+  canConvertImageToPdf,
+  moveBatchItem,
+  pdfCompatibleImageFormats,
+  runImageBatchToPdf,
+  supportedBatchImageLabels,
+  validateImageBatch,
+  type BatchPdfHandle,
+} from './core/imageBatchPdf';
 import { runRoute, type RunHandle, type RunResult } from './core/runner';
 import { now } from './core/clock';
 import { engineName } from './core/engineNames';
 import { activeStage, initialState, reduce, withOutputStructure, type FileView, type VizState } from './viz/model';
 import { XRay } from './viz/XRay';
-import { inspect } from './viz/inspect';
+import { BatchInspector, inspect } from './viz/inspect';
 import { fmtBytes, fmtMs } from './viz/scene';
 import type { FileStructure } from './core/structure/types';
 
@@ -36,51 +48,225 @@ const fileView = (p: Picked, format: FormatId): FileView => ({
   structure: p.structure,
 });
 
+const IDLE_BATCH_RUN: BatchRunState = { phase: 'idle', progress: null, statusText: '', result: null };
+
 export default function App() {
   const [picked, setPicked] = useState<Picked | null>(null);
   const [target, setTarget] = useState<FormatId | null>(null);
   /** The current run's visual; null shows the idle visual of the picked file. */
   const [viz, setViz] = useState<VizState | null>(null);
   const [result, setResult] = useState<RunResult | null>(null);
+  const [batch, setBatch] = useState<BatchItemView[] | null>(null);
+  const [batchRun, setBatchRun] = useState<BatchRunState>(IDLE_BATCH_RUN);
+  const [batchLive, setBatchLive] = useState('');
   const [dragging, setDragging] = useState(false);
   const run = useRef<RunHandle | null>(null);
+  const batchHandle = useRef<BatchPdfHandle | null>(null);
+  const runSeq = useRef(0);
+  const batchRunSeq = useRef(0);
+  const batchItemId = useRef(0);
+  const batchRef = useRef<BatchItemView[] | null>(null);
+  batchRef.current = batch;
+  const inputInspectAbort = useRef<AbortController | null>(null);
+  const outputInspectAbort = useRef<AbortController | null>(null);
+  const [batchInspector] = useState(
+    () => new BatchInspector((id, format) => {
+      setBatch((prev) =>
+        prev && prev.map((it) => it.id === id ? { ...it, format: format ?? it.format, inspecting: false } : it),
+      );
+    }),
+  );
+  const sizeError = useMemo(() => batch && batchSizeError(batch), [batch]);
+  useLayoutEffect(() => {
+    batchInspector.sync(batch && !sizeError ? batch : []);
+  }, [batch, batchInspector, sizeError]);
+  const filePickMode = useRef<'replace' | 'append'>('replace');
+  const pendingViz = useRef<{ state: VizState | null; raf: number }>({ state: null, raf: 0 });
   const downloadUrl = useRef<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const routes = useMemo(() => (picked?.format ? routesFrom(picked.format) : new Map<FormatId, Route>()), [picked?.format]);
   const readable = useMemo(() => readableFormats(), []);
+  const batchSupportedLabel = useMemo(() => supportedBatchImageLabels(), []);
+  const batchAccept = useMemo(
+    () =>
+      pdfCompatibleImageFormats()
+        .flatMap((id) => formatInfo(id).exts.map((e) => `.${e}`))
+        .join(','),
+    [],
+  );
 
   const releaseDownload = () => {
     if (downloadUrl.current) URL.revokeObjectURL(downloadUrl.current);
     downloadUrl.current = null;
   };
 
+  const cancelPendingViz = useCallback(() => {
+    if (pendingViz.current.raf) {
+      cancelAnimationFrame(pendingViz.current.raf);
+      pendingViz.current.raf = 0;
+    }
+    pendingViz.current.state = null;
+  }, []);
+
+  const cancelInputInspect = useCallback(() => {
+    inputInspectAbort.current?.abort();
+    inputInspectAbort.current = null;
+  }, []);
+
+  const cancelOutputInspect = useCallback(() => {
+    outputInspectAbort.current?.abort();
+    outputInspectAbort.current = null;
+  }, []);
+
+  const cancelBatchInspect = useCallback(() => batchInspector.stop(), [batchInspector]);
+
+  const resetBatchRun = useCallback(() => {
+    batchRunSeq.current++;
+    batchHandle.current?.cancel();
+    batchHandle.current = null;
+    releaseDownload();
+    setBatchRun(IDLE_BATCH_RUN);
+    setBatch((prev) => (prev ? prev.map((it) => (it.status === 'queued' ? it : { ...it, status: 'queued' })) : null));
+  }, []);
+
   const resetRun = useCallback(() => {
+    runSeq.current++;
+    cancelPendingViz();
+    cancelOutputInspect();
     run.current?.cancel();
     run.current = null;
     releaseDownload();
     setResult(null);
     setViz(null);
     setTarget(null);
-  }, []);
+  }, [cancelOutputInspect, cancelPendingViz]);
 
   const clear = useCallback(() => {
+    cancelInputInspect();
+    cancelBatchInspect();
     resetRun();
+    resetBatchRun();
     setPicked(null);
+    setBatch(null);
+    setBatchLive('');
     if (inputRef.current) inputRef.current.value = '';
-  }, [resetRun]);
+  }, [cancelBatchInspect, cancelInputInspect, resetBatchRun, resetRun]);
+
+  const makeBatchEntries = useCallback(
+    (files: readonly File[]): BatchItemView[] =>
+      files.map((file) => ({
+        id: `img-${++batchItemId.current}`,
+        file,
+        format: formatFromExtension(file.name),
+        inspecting: true,
+        status: 'queued',
+      })),
+    [],
+  );
+
+  const chooseBatch = useCallback(
+    (files: readonly File[]) => {
+      cancelInputInspect();
+      cancelBatchInspect();
+      resetRun();
+      resetBatchRun();
+      setPicked(null);
+      const entries = makeBatchEntries(files);
+      setBatch(entries);
+      setBatchLive(`Added ${entries.length} ${entries.length === 1 ? 'image' : 'images'} for PDF.`);
+    },
+    [cancelBatchInspect, cancelInputInspect, makeBatchEntries, resetBatchRun, resetRun],
+  );
+
+  const appendBatchFiles = useCallback(
+    (files: readonly File[]) => {
+      if (files.length === 0) return;
+      const entries = makeBatchEntries(files);
+      if (batchRef.current) {
+        resetBatchRun();
+        setBatch((prev) => [...(prev ?? []), ...entries]);
+        setBatchLive(`Added ${entries.length} more ${entries.length === 1 ? 'image' : 'images'}.`);
+        return;
+      }
+      if (picked) {
+        const needsInspect = picked.inspecting;
+        const first: BatchItemView = {
+          id: `img-${++batchItemId.current}`,
+          file: picked.file,
+          format: picked.format,
+          inspecting: needsInspect,
+          status: 'queued',
+        };
+        cancelInputInspect();
+        cancelBatchInspect();
+        resetRun();
+        resetBatchRun();
+        setPicked(null);
+        setBatch([first, ...entries]);
+        setBatchLive(`Combined ${1 + entries.length} images into PDF queue.`);
+        return;
+      }
+      chooseBatch(files);
+    },
+    [
+      cancelBatchInspect,
+      cancelInputInspect,
+      chooseBatch,
+      makeBatchEntries,
+      picked,
+      resetBatchRun,
+      resetRun,
+    ],
+  );
+
+  const openPicker = useCallback(
+    (mode: 'replace' | 'append') => {
+      const el = inputRef.current;
+      if (!el) return;
+      filePickMode.current = mode;
+      el.accept = mode === 'append' ? batchAccept : '';
+      el.click();
+    },
+    [batchAccept],
+  );
 
   const choose = useCallback(async (file: File) => {
+    cancelInputInspect();
+    cancelBatchInspect();
     resetRun();
+    resetBatchRun();
+    setBatch(null);
+    const controller = new AbortController();
+    inputInspectAbort.current = controller;
     const guess = formatFromExtension(file.name);
     setPicked({ file, format: guess, structure: null, inspecting: true });
     try {
-      const r = await inspect(file, file.name);
+      const r = await inspect(file, file.name, undefined, controller.signal);
+      if (controller.signal.aborted) return;
       setPicked((p) => (p?.file === file ? { file, format: r.format ?? guess, structure: r.structure, inspecting: false } : p));
     } catch {
+      if (controller.signal.aborted) return;
       setPicked((p) => (p?.file === file ? { ...p, inspecting: false } : p));
+    } finally {
+      if (inputInspectAbort.current === controller) inputInspectAbort.current = null;
     }
-  }, [resetRun]);
+  }, [cancelBatchInspect, cancelInputInspect, resetBatchRun, resetRun]);
+
+  const handleSelectedFiles = useCallback(
+    (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      const files = Array.from(fileList);
+      if (files.length === 1 && !batchRef.current) {
+        void choose(files[0]!);
+      } else if (batchRef.current && batchRun.phase !== 'running') {
+        appendBatchFiles(files);
+      } else {
+        chooseBatch(files);
+      }
+    },
+    [appendBatchFiles, batchRun.phase, choose, chooseBatch],
+  );
 
   // Idle visual: the inspected input with no route yet.
   const idle = useMemo(() => {
@@ -94,54 +280,244 @@ export default function App() {
     if (!picked?.format || !target) return;
     const route = routes.get(target);
     if (!route) return;
+    const seq = ++runSeq.current;
+    cancelPendingViz();
+    cancelOutputInspect();
     releaseDownload();
     setResult(null);
     let state = initialState(fileView(picked, picked.format), route, now());
     setViz(state);
+    const flushViz = (next: VizState) => {
+      cancelPendingViz();
+      setViz(next);
+    };
+    const scheduleViz = (next: VizState) => {
+      pendingViz.current.state = next;
+      if (!pendingViz.current.raf) {
+        pendingViz.current.raf = requestAnimationFrame(() => {
+          pendingViz.current.raf = 0;
+          const queued = pendingViz.current.state;
+          pendingViz.current.state = null;
+          if (queued && runSeq.current === seq) setViz(queued);
+        });
+      }
+    };
     const handle = runRoute(
       route,
       picked.file,
       picked.file.name,
       (ev) => {
-        if (ev.type === 'log') return; // engine diagnostics, not shown
+        if (ev.type === 'log' || runSeq.current !== seq) return; // engine diagnostics or stale run
         state = reduce(state, ev, findHop);
-        setViz(state);
+        if (ev.type === 'progress' || ev.type === 'asset') {
+          scheduleViz(state);
+        } else {
+          flushViz(state);
+        }
         if (ev.type === 'done') {
           const res = ev.result;
           setResult(res);
           run.current = null;
+          const controller = new AbortController();
+          outputInspectAbort.current = controller;
           // Parse the real output so the expected layout resolves into the true one.
-          inspect(res.blob, res.name, res.format)
+          inspect(res.blob, res.name, res.format, controller.signal)
             .then((r) => {
+              if (controller.signal.aborted || runSeq.current !== seq) return;
               if (r.structure) {
                 state = withOutputStructure(state, r.structure);
                 setViz(state);
               }
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              if (outputInspectAbort.current === controller) outputInspectAbort.current = null;
+            });
         }
         if (ev.type === 'error' || ev.type === 'cancelled') run.current = null;
       },
     );
     run.current = handle;
     handle.done.catch(() => {});
-  }, [picked, target, routes]);
+  }, [picked, target, routes, cancelOutputInspect, cancelPendingViz]);
 
-  const download = () => {
-    if (!result) return;
+  const triggerDownload = (blob: Blob, name: string) => {
     releaseDownload();
     // A generic type makes every browser save the file instead of opening
     // displayable types (Firefox would open an image/webp blob in place).
-    const url = URL.createObjectURL(new Blob([result.blob], { type: 'application/octet-stream' }));
+    const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }));
     downloadUrl.current = url;
     const a = document.createElement('a');
     a.href = url;
-    a.download = result.name;
+    a.download = name;
     a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
   };
+
+  const download = () => {
+    if (!result) return;
+    triggerDownload(result.blob, result.name);
+  };
+
+  const downloadBatch = () => {
+    if (!batchRun.result) return;
+    triggerDownload(batchRun.result.blob, batchRun.result.name);
+  };
+
+  const batchValidationError = useMemo(() => {
+    if (!batch || sizeError || batch.some((it) => it.inspecting)) return sizeError;
+    return validateImageBatch(batch.map((it) => ({ id: it.id, file: it.file, name: it.file.name, format: it.format })));
+  }, [batch, sizeError]);
+
+  const moveBatch = useCallback((from: number, to: number) => {
+    const items = batchRef.current;
+    const moved = items?.[from];
+    if (!items || !moved || to < 0 || to >= items.length) return;
+    resetBatchRun();
+    setBatchLive(`Moved ${moved.file.name} to position ${to + 1} of ${items.length}.`);
+    setBatch((prev) => prev && moveBatchItem(prev, from, to));
+  }, [resetBatchRun]);
+
+  const removeBatchItem = useCallback(
+    (id: string) => {
+      const items = batchRef.current;
+      const removed = items?.find((it) => it.id === id);
+      if (!items || !removed) return;
+      if (items.length === 1) return clear();
+      resetBatchRun();
+      setBatchLive(`Removed ${removed.file.name}. ${items.length - 1} remaining.`);
+      setBatch((prev) => prev && prev.filter((it) => it.id !== id));
+    },
+    [clear, resetBatchRun],
+  );
+
+  const removeUnsupportedBatchItems = useCallback(() => {
+    const next = batchRef.current?.filter((it) => it.inspecting || canConvertImageToPdf(it.format));
+    if (!next?.length) return clear();
+    resetBatchRun();
+    setBatchLive(`Removed unsupported files. ${next.length} remaining.`);
+    setBatch(next);
+  }, [clear, resetBatchRun]);
+
+  const startBatch = useCallback((paper: PdfPaper) => {
+    if (!batch || batch.length === 0) return;
+    const seq = ++batchRunSeq.current;
+    releaseDownload();
+    const total = batch.length;
+    setBatch((prev) => (prev ? prev.map((it) => ({ ...it, status: 'queued' })) : prev));
+    setBatchRun({ phase: 'running', progress: 0, statusText: `Starting ${total} ${total === 1 ? 'image' : 'images'}…`, result: null });
+    setBatchLive(`Combining ${total} ${total === 1 ? 'image' : 'images'} into one PDF.`);
+
+    const handle = runImageBatchToPdf(
+      batch.map((it) => ({ id: it.id, file: it.file, name: it.file.name, format: it.format })),
+      (ev) => {
+        if (batchRunSeq.current !== seq) return;
+        const stagesTotal = total > 1 || paper !== 'original' ? total + 1 : 1;
+        switch (ev.type) {
+          case 'scan-check':
+            setBatchRun({
+              phase: 'running',
+              progress: null,
+              statusText: `Checking for direct placement · ${Math.round(ev.value * total)} of ${total} images`,
+              result: null,
+            });
+            break;
+          case 'item-start':
+            setBatch((prev) =>
+              prev ? prev.map((it, idx) => (idx === ev.index ? { ...it, status: 'active' } : it)) : prev,
+            );
+            setBatchRun({
+              phase: 'running',
+              progress: ev.index / stagesTotal,
+              statusText: `Converting image ${ev.index + 1} of ${ev.total}: ${ev.name}`,
+              result: null,
+            });
+            break;
+          case 'item-asset':
+            setBatchRun((prev) =>
+              prev.phase === 'running'
+                ? {
+                    ...prev,
+                    statusText: ev.loaded === ev.total
+                      ? `Converting image ${ev.index + 1} of ${total}: ${batch[ev.index]!.file.name}`
+                      : `Image ${ev.index + 1} of ${total} · Loading converter · ${fmtBytes(ev.loaded)}${ev.total ? ` of ${fmtBytes(ev.total)}` : ''}`,
+                  }
+                : prev,
+            );
+            break;
+          case 'item-done':
+            setBatch((prev) =>
+              prev ? prev.map((it, idx) => (idx === ev.index ? { ...it, status: 'done' } : it)) : prev,
+            );
+            setBatchRun({
+              phase: 'running',
+              progress: (ev.index + 1) / stagesTotal,
+              statusText: `Converted ${ev.index + 1} of ${ev.total} images`,
+              result: null,
+            });
+            break;
+          case 'merge-start':
+            setBatchRun({
+              phase: 'running',
+              progress: total / stagesTotal,
+              statusText: `Combining pages…`,
+              result: null,
+            });
+            break;
+          case 'merge-asset':
+            setBatchRun((prev) =>
+              prev.phase === 'running'
+                ? {
+                    ...prev,
+                    statusText: ev.loaded === ev.total
+                      ? `Combining pages…`
+                      : `Loading PDF combiner · ${fmtBytes(ev.loaded)}${ev.total ? ` of ${fmtBytes(ev.total)}` : ''}`,
+                  }
+                : prev,
+            );
+            break;
+          case 'merge-progress':
+            setBatchRun({
+              phase: 'running',
+              progress: (total + ev.value) / stagesTotal,
+              statusText: `Combining pages into one PDF (${Math.floor(ev.value * 100)}%)…`,
+              result: null,
+            });
+            break;
+          case 'done':
+            batchHandle.current = null;
+            if (ev.result.preservedStreams) setBatch(prev => prev?.map(it => ({ ...it, status: 'done' })) ?? null);
+            setBatchRun({
+              phase: 'done',
+              progress: 1,
+              statusText: `Done — ${ev.result.pages} pages`,
+              result: ev.result,
+            });
+            setBatchLive(`Combined ${ev.result.imageCount} images into ${ev.result.name} (${ev.result.pages} pages).`);
+            break;
+          case 'error':
+            batchHandle.current = null;
+            setBatch((prev) =>
+              prev && prev.map((it, idx) => ({ ...it, status: idx === ev.index ? 'failed' : 'queued' })),
+            );
+            setBatchRun({ phase: 'error', progress: null, statusText: '', error: ev.message, result: null });
+            setBatchLive(`Failed: ${ev.message}`);
+            break;
+          case 'cancelled':
+            batchHandle.current = null;
+            setBatch((prev) => prev && prev.map((it) => ({ ...it, status: 'queued' })));
+            setBatchRun({ phase: 'cancelled', progress: null, statusText: '', result: null });
+            setBatchLive('Cancelled.');
+            break;
+        }
+      },
+      { paper },
+    );
+    batchHandle.current = handle;
+    handle.done.catch(() => {});
+  }, [batch]);
 
   // Drag & drop anywhere, paste from clipboard.
   useEffect(() => {
@@ -157,12 +533,10 @@ export default function App() {
     const drop = (e: DragEvent) => {
       e.preventDefault();
       setDragging(false);
-      const f = e.dataTransfer?.files?.[0];
-      if (f) void choose(f);
+      handleSelectedFiles(e.dataTransfer?.files ?? null);
     };
     const paste = (e: ClipboardEvent) => {
-      const f = e.clipboardData?.files?.[0];
-      if (f) void choose(f);
+      handleSelectedFiles(e.clipboardData?.files ?? null);
     };
     window.addEventListener('dragover', over);
     window.addEventListener('dragleave', leave);
@@ -174,9 +548,22 @@ export default function App() {
       window.removeEventListener('drop', drop);
       window.removeEventListener('paste', paste);
     };
-  }, [choose]);
+  }, [handleSelectedFiles]);
 
-  useEffect(() => () => releaseDownload(), []);
+  useEffect(
+    () => () => {
+      cancelPendingViz();
+      cancelInputInspect();
+      cancelOutputInspect();
+      cancelBatchInspect();
+      run.current?.cancel();
+      run.current = null;
+      batchHandle.current?.cancel();
+      batchHandle.current = null;
+      releaseDownload();
+    },
+    [cancelBatchInspect, cancelInputInspect, cancelOutputInspect, cancelPendingViz],
+  );
 
   const running = viz?.phase === 'running';
   const grouped = useMemo(() => {
@@ -211,7 +598,7 @@ export default function App() {
         </div>
       </header>
 
-      {!picked && (
+      {!picked && !batch && (
         <section className="hero">
           <h1>
             Convert files
@@ -219,12 +606,12 @@ export default function App() {
             <em>without uploading them.</em>
           </h1>
           <p className="lede">
-            Works with images, documents, spreadsheets, audio and video. Pick a file, choose the format you
-            want, and download the result. Everything happens in this browser tab.
+            Works with images, documents, spreadsheets, audio and video. Pick a file to convert, or select
+            several images to combine them in order into one PDF. Everything happens in this browser tab.
           </p>
-          <button className="drop glass" onClick={() => inputRef.current?.click()}>
+          <button className="drop glass" onClick={() => openPicker('replace')}>
             <span className="drop-title">Choose a file</span>
-            <span className="drop-sub">or drag it onto the page</span>
+            <span className="drop-sub">or drag one file, or multiple images to make one PDF</span>
           </button>
           <Formats readable={readable} />
           <Privacy />
@@ -234,14 +621,41 @@ export default function App() {
       <input
         ref={inputRef}
         type="file"
+        multiple
         hidden
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void choose(f);
+          const mode = filePickMode.current;
+          filePickMode.current = 'replace';
+          e.target.accept = '';
+          if (mode === 'append') {
+            if (e.target.files?.length) appendBatchFiles(Array.from(e.target.files));
+          } else {
+            handleSelectedFiles(e.target.files);
+          }
+          e.target.value = '';
         }}
       />
 
-      {picked && (
+      {batch && (
+        <BatchPdf
+          items={batch}
+          run={batchRun}
+          supportedLabel={batchSupportedLabel}
+          validationError={batchValidationError}
+          liveText={batchLive}
+          onMove={moveBatch}
+          onRemove={removeBatchItem}
+          onRemoveUnsupported={removeUnsupportedBatchItems}
+          onAdd={() => openPicker('append')}
+          onStart={startBatch}
+          onCancel={() => batchHandle.current?.cancel()}
+          onDownload={downloadBatch}
+          onEditAgain={resetBatchRun}
+          onClear={clear}
+        />
+      )}
+
+      {picked && !batch && (
         <section className="bench">
           <XRay state={shown} label={liveText || `Structure of ${picked.file.name}`} />
           <p className="sr-only" aria-live="polite">
@@ -261,9 +675,16 @@ export default function App() {
                 <span>
                   Convert <b className="flow-text">{formatInfo(picked.format).label}</b> to
                 </span>
-                <button className="ghost" onClick={clear}>
-                  Choose another file
-                </button>
+                <div className="actions">
+                  {canConvertImageToPdf(picked.format) && (
+                    <button type="button" className="ghost" onClick={() => openPicker('append')}>
+                      Add images for PDF
+                    </button>
+                  )}
+                  <button type="button" className="ghost" onClick={clear}>
+                    Choose another file
+                  </button>
+                </div>
               </div>
               {grouped.length === 0 && !picked.inspecting && (
                 <div className="notice">{formatInfo(picked.format).label} files can&rsquo;t be converted yet.</div>
@@ -345,6 +766,7 @@ export default function App() {
           Free and open source (GPL-3.0). Built on ImageMagick, MuPDF, resvg, pandoc, Typst, SheetJS, Mediabunny
           and FFmpeg.
         </span>
+        {import.meta.env.PROD && <a href="./print-tray.html" download>Download Print tray for offline use</a>}
         <a href="https://github.com/LLRHook/image-to-pdf-converter" rel="noreferrer noopener">
           Source code
         </a>

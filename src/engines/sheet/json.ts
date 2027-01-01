@@ -133,19 +133,30 @@ export function headerNames(first: readonly Cell[] | undefined, width: number): 
 
 const J = (v: unknown) => JSON.stringify(v);
 
-/** One table as a JSON array text, one row per line. `indent` is the nesting prefix. */
-function tableJsonParts(t: Table, header: boolean, indent: string, onRows: (n: number) => void): string[] {
-  const parts: string[] = [];
+/** Maximum buffered characters before flushing a JSON text chunk (bounds string size on wide tables). */
+const MAX_CHUNK_CHARS = 1024 * 1024;
+
+/** Append one table as row- and byte-bounded JSON text chunks into `out` (avoids per-row Blob parts, spread overflows, and huge strings). */
+function appendTableJsonParts(
+  out: string[],
+  t: Table,
+  header: boolean,
+  indent: string,
+  onRows: (n: number) => void,
+): void {
   const rows = t.rows;
   const body = header ? rows.slice(1) : rows;
   if (body.length === 0 && (!header || rows.length <= 1)) {
     onRows(rows.length);
-    return ['[]'];
+    out.push('[]');
+    return;
   }
   const keys = header ? headerNames(rows[0], t.cols).map((k) => J(k)) : [];
   const inner = indent + '  ';
-  parts.push('[\n');
+  out.push('[\n');
   const BATCH = 2048;
+  const chunk: string[] = [];
+  let chunkChars = 0;
   let pending = header ? 1 : 0;
   for (let i = 0; i < body.length; i++) {
     const row = body[i]!;
@@ -159,23 +170,40 @@ function tableJsonParts(t: Table, header: boolean, indent: string, onRows: (n: n
       for (let c = 0; c < items.length; c++) items[c] = J(cellJson(row[c]));
       line = `[${items.join(',')}]`;
     }
-    parts.push(inner + line + (i < body.length - 1 ? ',\n' : '\n'));
-    if (++pending >= BATCH) {
+    const piece = inner + line + (i < body.length - 1 ? ',\n' : '\n');
+    if (chunk.length > 0 && chunkChars + piece.length > MAX_CHUNK_CHARS) {
+      out.push(chunk.join(''));
+      chunk.length = 0;
+      chunkChars = 0;
+    }
+    chunk.push(piece);
+    chunkChars += piece.length;
+    if (++pending >= BATCH || chunkChars >= MAX_CHUNK_CHARS) {
+      out.push(chunk.join(''));
+      chunk.length = 0;
+      chunkChars = 0;
       onRows(pending);
       pending = 0;
     }
   }
+  if (chunk.length) out.push(chunk.join(''));
   if (pending) onRows(pending);
-  parts.push(indent + ']');
-  return parts;
+  out.push(indent + ']');
 }
 
 /** Tables -> JSON text parts. One table: a bare array; several: an object keyed by sheet name. */
 export function tablesToJsonParts(tables: Table[], header: boolean, onRows: (n: number) => void): string[] {
-  if (tables.length === 1) return [...tableJsonParts(tables[0]!, header, '', onRows), '\n'];
-  const parts: string[] = ['{\n'];
+  const parts: string[] = [];
+  if (tables.length === 1) {
+    appendTableJsonParts(parts, tables[0]!, header, '', onRows);
+    parts.push('\n');
+    return parts;
+  }
+  parts.push('{\n');
   tables.forEach((t, i) => {
-    parts.push(`  ${J(t.name)}: `, ...tableJsonParts(t, header, '  ', onRows), i < tables.length - 1 ? ',\n' : '\n');
+    parts.push(`  ${J(t.name)}: `);
+    appendTableJsonParts(parts, t, header, '  ', onRows);
+    parts.push(i < tables.length - 1 ? ',\n' : '\n');
   });
   parts.push('}\n');
   return parts;

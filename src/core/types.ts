@@ -147,7 +147,19 @@ export interface HopJob {
   options: Record<string, unknown>;
 }
 
-export type ToWorker = { type: 'run'; job: HopJob };
+export type PdfPaper = 'original' | 'letter' | 'a4';
+
+export interface MergePdfJob {
+  inputs: Blob[];
+  paper?: PdfPaper;
+  maxPages?: number;
+  maxOutputBytes?: number;
+}
+
+export type ToWorker =
+  | { type: 'run'; job: HopJob }
+  | { type: 'merge-pdf'; job: MergePdfJob }
+  | { type: 'scan-pdf'; job: MergePdfJob };
 
 export type FromWorker =
   | { type: 'stage'; stage: StageId; at: number }
