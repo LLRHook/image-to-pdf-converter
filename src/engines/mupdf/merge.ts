@@ -29,8 +29,9 @@ function explainMergeError(err: unknown): Error {
   return new Error(`Could not combine pages into one PDF: ${raw.replace(/^Error:\s*/, '')}`);
 }
 
+/** Consumes the worker's private structured clone, releasing each PDF as it is read. */
 export async function mergePdfs(
-  inputs: readonly Blob[],
+  inputs: Blob[],
   ctx: EngineContext,
   limits: MergePdfLimits = {},
 ): Promise<MergePdfResult> {
@@ -38,10 +39,8 @@ export async function mergePdfs(
   const maxPages = limits.maxPages ?? MAX_PAGES;
   const maxOutputBytes = limits.maxOutputBytes ?? MAX_OUTPUT_BYTES;
 
-  ctx.stage('load');
-  const mupdf = await loadMupdf(ctx);
-
-  ctx.stage('package');
+  const total = inputs.length;
+  let mupdf: Mupdf | undefined;
   let out: InstanceType<Mupdf['PDFDocument']> | undefined;
   let saveBuf: InstanceType<Mupdf['Buffer']> | undefined;
   let totalPages = 0;
@@ -49,10 +48,12 @@ export async function mergePdfs(
   let firstHeight: number | undefined;
 
   try {
+    ctx.stage('load');
+    mupdf = await loadMupdf(ctx);
+    ctx.stage('package');
     out = new mupdf.PDFDocument();
-    for (let i = 0; i < inputs.length; i++) {
-      const blob = inputs[i]!;
-      let bytes: Uint8Array | null = new Uint8Array(await blob.arrayBuffer());
+    for (let i = 0; i < total; i++) {
+      let bytes: Uint8Array | null = new Uint8Array(await inputs.shift()!.arrayBuffer());
       if (bytes.byteLength === 0) throw userError(`Image ${i + 1} produced an empty PDF page.`);
       let src: InstanceType<Mupdf['Document']> | undefined;
       try {
@@ -89,7 +90,7 @@ export async function mergePdfs(
         }
       }
       if ((i + 1) % STORE_FLUSH_INTERVAL === 0) flushStore(mupdf);
-      ctx.progress((i + 1) / inputs.length);
+      ctx.progress((i + 1) / total);
     }
 
     saveBuf = out.saveToBuffer('compress');
@@ -104,6 +105,7 @@ export async function mergePdfs(
   } catch (err) {
     throw explainMergeError(err);
   } finally {
+    inputs.length = 0;
     try {
       saveBuf?.destroy();
     } catch {
@@ -115,7 +117,7 @@ export async function mergePdfs(
       /* ignore cleanup errors after trap */
     }
     try {
-      flushStore(mupdf);
+      if (mupdf) flushStore(mupdf);
     } catch {
       /* ignore cleanup errors after trap */
     }

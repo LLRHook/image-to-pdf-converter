@@ -43,6 +43,46 @@ beforeAll(async () => {
 });
 
 describe('mergePdfs (multi-image -> one PDF)', () => {
+  it('drops consumed blobs before serialization and releases unread inputs on failure', async () => {
+    const pdf = await imageToPdfBlob(12, 18, [10, 20, 30, 255], 'scan.png');
+    const queue = [pdf, pdf, pdf];
+    const ctx = testContext();
+    const pending: number[] = [];
+    ctx.progress = () => pending.push(queue.length);
+    const merged = await mergePdfs(queue, ctx);
+    expect(pending).toEqual([2, 1, 0]);
+    expect(merged.pages).toBe(3);
+    const unread = new Blob(['unread']);
+    const read = vi.spyOn(unread, 'arrayBuffer');
+    const broken = [pdf, new Blob([]), unread];
+    await expect(mergePdfs(broken, testContext())).rejects.toThrow('Image 2 produced an empty PDF');
+    expect(broken).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('skipping batch thumbnails preserves the complete rendered raster and page facts', async () => {
+    const input = encodePng(solidRaster(75, 108, [70, 100, 210, 180]));
+    const request = { input, name: 'scan.png', from: 'png', to: 'pdf' } as const;
+    const normal = await runEngine(magickEngine, request);
+    const batch = await runEngine(magickEngine, { ...request, options: { preview: false } });
+    expect(normal.ctx.previews).toHaveLength(1);
+    expect(batch.ctx.previews).toHaveLength(0);
+    expect(batch.ctx.factsSeen).toEqual(normal.ctx.factsSeen);
+    const render = (bytes: Uint8Array) => {
+      const doc = mupdf.Document.openDocument(bytes, 'application/pdf');
+      const page = doc.loadPage(0);
+      const pix = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false);
+      try {
+        return { bounds: page.getBounds(), rgb: Buffer.from(pix.getPixels()) };
+      } finally {
+        pix.destroy();
+        page.destroy();
+        doc.destroy();
+      }
+    };
+    expect(render(batch.bytes)).toEqual(render(normal.bytes));
+  });
+
   it('merges distinct image PDFs in exact order with preserved dimensions, page count and visual fidelity', async () => {
     const redPdf = await imageToPdfBlob(80, 50, [220, 30, 30, 255], 'red.png');
     const greenPdf = await imageToPdfBlob(60, 90, [30, 200, 40, 255], 'green.png');

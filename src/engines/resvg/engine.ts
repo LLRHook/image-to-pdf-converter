@@ -52,12 +52,13 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
     probe.free();
     ctx.facts({ kind: 'raster', width: p.width, height: p.height, frames: 1, channels: 4, depth: 8 });
 
-    // A real vector-rendered thumbnail, drawn before the big render starts.
-    const small = open(svg, fonts, { mode: p.width >= p.height ? 'width' : 'height', value: Math.min(96, Math.max(p.width, p.height)) });
-    const thumb = small.render();
-    ctx.preview({ kind: 'pixels', width: thumb.width, height: thumb.height, rgba: unpremultiply(thumb.pixels) });
-    thumb.free();
-    small.free();
+    if (req.options.preview !== false) {
+      const small = open(svg, fonts, { mode: p.width >= p.height ? 'width' : 'height', value: Math.min(96, Math.max(p.width, p.height)) });
+      const thumb = small.render();
+      ctx.preview({ kind: 'pixels', width: thumb.width, height: thumb.height, rgba: unpremultiply(thumb.pixels) });
+      thumb.free();
+      small.free();
+    }
 
     ctx.stage('transform');
     const r = open(svg, fonts, p.fitTo);

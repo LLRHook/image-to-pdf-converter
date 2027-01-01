@@ -113,7 +113,12 @@ export function runRoute(
         type: 'run',
         job: { engine: hop.engine, input: blob, name, from: hop.from, to: hop.to, options: options.options ?? {} },
       };
-      w.postMessage(msg);
+      try {
+        w.postMessage(msg);
+      } catch (err) {
+        finish();
+        reject(err);
+      }
     });
 
   const done = (async (): Promise<RunResult> => {

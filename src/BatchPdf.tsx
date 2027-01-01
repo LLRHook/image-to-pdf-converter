@@ -1,5 +1,6 @@
 import { formatInfo, type FormatId } from './core/formats';
 import { BATCH_PDF_LIMITS, canConvertImageToPdf, type BatchPdfResult } from './core/imageBatchPdf';
+import { routesFrom } from './core/registry';
 import { fmtBytes } from './viz/scene';
 
 export type BatchItemStatus = 'queued' | 'active' | 'done' | 'failed';
@@ -59,6 +60,10 @@ export function BatchPdf({
   const unsupportedCount = items.filter((it) => !it.inspecting && !canConvertImageToPdf(it.format)).length;
   const totalBytes = items.reduce((sum, it) => sum + it.file.size, 0);
   const canConvert = !running && !inspectingAny && items.length > 0 && !validationError;
+  const lossy = items.some((it) =>
+    !it.inspecting && canConvertImageToPdf(it.format) && routesFrom(it.format).get('pdf')?.fidelity === 'lossy',
+  );
+  const svg = items.some((it) => !it.inspecting && it.format === 'svg');
 
   return (
     <section className="bench" aria-label="Combine images into one PDF">
@@ -92,7 +97,7 @@ export function BatchPdf({
           <div className="formats-list">{supportedLabel}</div>
         </div>
 
-        {validationError && !inspectingAny && run.phase === 'idle' && (
+        {validationError && run.phase === 'idle' && (
           <div className="notice batch-notice" role="alert">
             <span>{validationError}</span>
             {unsupportedCount > 0 && (
@@ -107,7 +112,7 @@ export function BatchPdf({
           {items.map((item, i) => {
             const supported = canConvertImageToPdf(item.format);
             const badge = item.inspecting
-              ? 'Checking…'
+              ? (validationError ? 'Waiting' : 'Checking…')
               : item.format && supported
                 ? formatInfo(item.format).label
                 : item.format
@@ -171,13 +176,15 @@ export function BatchPdf({
         {run.phase === 'idle' && (
           <div className="go">
             <div className="route">
-              One page per image in this order (multi-frame GIF/TIFF keep all frames).
+              One page per image in this order. Multi-frame images can add extra pages.
               <div className="route-note">
                 Processed sequentially in isolated workers on your computer. Transparent areas become white.
+                {lossy && ' Some images will be re-encoded as JPEG and may lose detail.'}
+                {svg && ' SVGs are rendered as pixels and may be resized. Text without a bundled font is skipped.'}
               </div>
             </div>
             <button type="button" className="primary" onClick={onStart} disabled={!canConvert}>
-              {inspectingAny
+              {inspectingAny && !validationError
                 ? 'Checking formats…'
                 : `Combine ${items.length} ${items.length === 1 ? 'image' : 'images'} into PDF`}
             </button>
@@ -246,7 +253,7 @@ export function BatchPdf({
 
         {run.phase === 'cancelled' && (
           <div className="go">
-            <div className="route">Stopped — conversion cancelled and worker memory freed.</div>
+            <div className="route">Conversion cancelled. Your images are still in order for another try.</div>
             <div className="actions">
               <button type="button" className="ghost" onClick={onEditAgain}>
                 Edit list

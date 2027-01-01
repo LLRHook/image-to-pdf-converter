@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  batchSizeError,
   canConvertImageToPdf,
   moveBatchItem,
   pdfCompatibleImageFormats,
@@ -21,6 +22,7 @@ class FakeBatchWorker {
   onerror: ((e: ErrorEvent) => void) | null = null;
   onmessageerror: ((e: MessageEvent) => void) | null = null;
   posted: ToWorker[] = [];
+  senderInputs?: Blob[];
   terminated = false;
 
   constructor(
@@ -36,7 +38,8 @@ class FakeBatchWorker {
   }
 
   postMessage(msg: ToWorker) {
-    this.posted.push(msg);
+    if (msg.type === 'merge-pdf') this.senderInputs = msg.job.inputs;
+    this.posted.push(structuredClone(msg));
   }
 
   terminate() {
@@ -86,6 +89,9 @@ describe('imageBatchPdf helpers and validation', () => {
   });
 
   it('validates count, total size, empty files, and unsupported formats upfront', () => {
+    const unchecked = [{ file: new Blob(['abc']) }, { file: new Blob(['def']) }];
+    expect(batchSizeError(unchecked, { maxFiles: 2, maxTotalInputBytes: 6 })).toBeNull();
+    expect(batchSizeError(unchecked, { maxTotalInputBytes: 5 })).toMatch(/more than 5 B/);
     expect(validateImageBatch([])).toMatch(/at least one image/);
     expect(validateImageBatch([img('1', 'a.png'), img('2', 'b.png')], { maxFiles: 1 })).toMatch(/limit for one PDF is 1/);
     expect(validateImageBatch([img('1', 'a.png', 'png', 200), img('2', 'b.png', 'png', 200)], { maxTotalInputBytes: 300 })).toMatch(/more than 300 B/);
@@ -147,6 +153,10 @@ describe('runImageBatchToPdf sequential execution, bounds and cancellation', () 
     expect(FakeBatchWorker.liveCount).toBe(0);
     expect(FakeBatchWorker.instances).toHaveLength(4); // 3 image hops + 1 merge worker
     const mergeMsg = FakeBatchWorker.instances[3]!.posted[0]!;
+    expect(FakeBatchWorker.instances[3]!.senderInputs).toEqual([]);
+    for (const w of FakeBatchWorker.instances.slice(0, 3)) {
+      expect(w.posted[0]).toMatchObject({ type: 'run', job: { options: { preview: false } } });
+    }
     expect(mergeMsg.type).toBe('merge-pdf');
     if (mergeMsg.type === 'merge-pdf') {
       const texts = await Promise.all(mergeMsg.job.inputs.map((b) => b.text()));
@@ -169,6 +179,41 @@ describe('runImageBatchToPdf sequential execution, bounds and cancellation', () 
     expect(FakeBatchWorker.instances).toHaveLength(1);
     expect(res.name).toBe('solo.pdf');
     expect(res.pages).toBe(1);
+  });
+
+  it.each(['run', 'merge-pdf'])('terminates the worker if sending %s throws', async (type) => {
+    FakeBatchWorker.onSpawn = (w) => {
+      const send = w.postMessage.bind(w);
+      w.postMessage = (msg) => {
+        if (msg.type === type) throw new Error('transfer failed');
+        send(msg);
+        queueMicrotask(() => w.emit({
+          type: 'done', result: { output: new Blob(['p']), ext: 'pdf', mime: 'application/pdf' }, at: 1,
+        }));
+      };
+    };
+    const events: BatchPdfEvent[] = [];
+    const handle = runImageBatchToPdf([img('1', 'a.png'), img('2', 'b.png')], (e) => events.push(e));
+    await expect(handle.done).rejects.toThrow('transfer failed');
+    handle.cancel();
+    expect(events.at(-1)?.type).toBe('error');
+    expect(FakeBatchWorker.liveCount).toBe(0);
+    expect(FakeBatchWorker.instances).toHaveLength(type === 'run' ? 1 : 3);
+  });
+
+  it('allows cancellation from merge-start before posting the PDFs', async () => {
+    FakeBatchWorker.onSpawn = (w) => queueMicrotask(() => w.emit({
+      type: 'done', result: { output: new Blob(['p']), ext: 'pdf', mime: 'application/pdf' }, at: 1,
+    }));
+    const events: BatchPdfEvent[] = [];
+    const handle = runImageBatchToPdf([img('1', 'a.png'), img('2', 'b.png')], (e) => {
+      events.push(e);
+      if (e.type === 'merge-start') handle.cancel();
+    });
+    await expect(handle.done).rejects.toThrow('Cancelled');
+    expect(FakeBatchWorker.instances[2]!.posted).toEqual([]);
+    expect(FakeBatchWorker.liveCount).toBe(0);
+    expect(events.slice(-2).map((e) => e.type)).toEqual(['merge-start', 'cancelled']);
   });
 
   it('cancelling mid-batch terminates the active worker and stops remaining images and merge', async () => {

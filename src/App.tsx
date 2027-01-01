@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { BatchPdf, type BatchItemView, type BatchRunState } from './BatchPdf';
 import { FAMILIES, formatFromExtension, formatInfo, type Family, type FormatId } from './core/formats';
 import { findHop, readableFormats, routesFrom } from './core/registry';
 import type { Route } from './core/graph';
 import {
+  batchSizeError,
   canConvertImageToPdf,
   moveBatchItem,
   pdfCompatibleImageFormats,
@@ -17,7 +18,7 @@ import { now } from './core/clock';
 import { engineName } from './core/engineNames';
 import { activeStage, initialState, reduce, withOutputStructure, type FileView, type VizState } from './viz/model';
 import { XRay } from './viz/XRay';
-import { inspect } from './viz/inspect';
+import { BatchInspector, inspect } from './viz/inspect';
 import { fmtBytes, fmtMs } from './viz/scene';
 import type { FileStructure } from './core/structure/types';
 
@@ -67,9 +68,17 @@ export default function App() {
   batchRef.current = batch;
   const inputInspectAbort = useRef<AbortController | null>(null);
   const outputInspectAbort = useRef<AbortController | null>(null);
-  const batchInspectAbort = useRef<AbortController | null>(null);
-  const batchInspectQueue = useRef<BatchItemView[]>([]);
-  const batchInspectRunning = useRef(false);
+  const [batchInspector] = useState(
+    () => new BatchInspector((id, format) => {
+      setBatch((prev) =>
+        prev && prev.map((it) => it.id === id ? { ...it, format: format ?? it.format, inspecting: false } : it),
+      );
+    }),
+  );
+  const sizeError = useMemo(() => batch && batchSizeError(batch), [batch]);
+  useLayoutEffect(() => {
+    batchInspector.sync(batch && !sizeError ? batch : []);
+  }, [batch, batchInspector, sizeError]);
   const filePickMode = useRef<'replace' | 'append'>('replace');
   const pendingViz = useRef<{ state: VizState | null; raf: number }>({ state: null, raf: 0 });
   const downloadUrl = useRef<string | null>(null);
@@ -109,12 +118,7 @@ export default function App() {
     outputInspectAbort.current = null;
   }, []);
 
-  const cancelBatchInspect = useCallback(() => {
-    batchInspectQueue.current = [];
-    batchInspectRunning.current = false;
-    batchInspectAbort.current?.abort();
-    batchInspectAbort.current = null;
-  }, []);
+  const cancelBatchInspect = useCallback(() => batchInspector.stop(), [batchInspector]);
 
   const resetBatchRun = useCallback(() => {
     batchRunSeq.current++;
@@ -148,44 +152,6 @@ export default function App() {
     if (inputRef.current) inputRef.current.value = '';
   }, [cancelBatchInspect, cancelInputInspect, resetBatchRun, resetRun]);
 
-  /** Drain queued batch items sequentially so at most one inspect worker runs at a time. */
-  const enqueueBatchInspect = useCallback((added: readonly BatchItemView[]) => {
-    if (added.length === 0) return;
-    batchInspectQueue.current.push(...added);
-    if (batchInspectRunning.current) return;
-    batchInspectRunning.current = true;
-    const controller = new AbortController();
-    batchInspectAbort.current = controller;
-    void (async () => {
-      try {
-        while (batchInspectQueue.current.length > 0 && !controller.signal.aborted) {
-          const entry = batchInspectQueue.current.shift()!;
-          try {
-            const r = await inspect(entry.file, entry.file.name, undefined, controller.signal);
-            if (controller.signal.aborted) return;
-            setBatch((prev) =>
-              prev
-                ? prev.map((it) =>
-                    it.id === entry.id ? { ...it, format: r.format ?? it.format, inspecting: false } : it,
-                  )
-                : prev,
-            );
-          } catch {
-            if (controller.signal.aborted) return;
-            setBatch((prev) =>
-              prev ? prev.map((it) => (it.id === entry.id ? { ...it, inspecting: false } : it)) : prev,
-            );
-          }
-        }
-      } finally {
-        if (batchInspectAbort.current === controller) {
-          batchInspectAbort.current = null;
-          batchInspectRunning.current = false;
-        }
-      }
-    })();
-  }, []);
-
   const makeBatchEntries = useCallback(
     (files: readonly File[]): BatchItemView[] =>
       files.map((file) => ({
@@ -208,9 +174,8 @@ export default function App() {
       const entries = makeBatchEntries(files);
       setBatch(entries);
       setBatchLive(`Added ${entries.length} ${entries.length === 1 ? 'image' : 'images'} for PDF.`);
-      enqueueBatchInspect(entries);
     },
-    [cancelBatchInspect, cancelInputInspect, enqueueBatchInspect, makeBatchEntries, resetBatchRun, resetRun],
+    [cancelBatchInspect, cancelInputInspect, makeBatchEntries, resetBatchRun, resetRun],
   );
 
   const appendBatchFiles = useCallback(
@@ -221,7 +186,6 @@ export default function App() {
         resetBatchRun();
         setBatch((prev) => [...(prev ?? []), ...entries]);
         setBatchLive(`Added ${entries.length} more ${entries.length === 1 ? 'image' : 'images'}.`);
-        enqueueBatchInspect(entries);
         return;
       }
       if (picked) {
@@ -240,7 +204,6 @@ export default function App() {
         setPicked(null);
         setBatch([first, ...entries]);
         setBatchLive(`Combined ${1 + entries.length} images into PDF queue.`);
-        enqueueBatchInspect(needsInspect ? [first, ...entries] : entries);
         return;
       }
       chooseBatch(files);
@@ -249,7 +212,6 @@ export default function App() {
       cancelBatchInspect,
       cancelInputInspect,
       chooseBatch,
-      enqueueBatchInspect,
       makeBatchEntries,
       picked,
       resetBatchRun,
@@ -404,50 +366,39 @@ export default function App() {
   };
 
   const batchValidationError = useMemo(() => {
-    if (!batch) return null;
+    if (!batch || sizeError || batch.some((it) => it.inspecting)) return sizeError;
     return validateImageBatch(batch.map((it) => ({ id: it.id, file: it.file, name: it.file.name, format: it.format })));
-  }, [batch]);
+  }, [batch, sizeError]);
 
   const moveBatch = useCallback((from: number, to: number) => {
-    setBatch((prev) => {
-      if (!prev) return prev;
-      const moved = prev[from];
-      if (!moved || to < 0 || to >= prev.length) return prev;
-      setBatchLive(`Moved ${moved.file.name} to page ${to + 1} of ${prev.length}.`);
-      return moveBatchItem(prev, from, to);
-    });
-  }, []);
+    const items = batchRef.current;
+    const moved = items?.[from];
+    if (!items || !moved || to < 0 || to >= items.length) return;
+    resetBatchRun();
+    setBatchLive(`Moved ${moved.file.name} to position ${to + 1} of ${items.length}.`);
+    setBatch((prev) => prev && moveBatchItem(prev, from, to));
+  }, [resetBatchRun]);
 
   const removeBatchItem = useCallback(
     (id: string) => {
-      setBatch((prev) => {
-        if (!prev) return prev;
-        const removed = prev.find((it) => it.id === id);
-        const next = prev.filter((it) => it.id !== id);
-        if (next.length === 0) {
-          cancelBatchInspect();
-          setBatchLive('Cleared image list.');
-          return null;
-        }
-        if (removed) setBatchLive(`Removed ${removed.file.name}. ${next.length} remaining.`);
-        return next;
-      });
+      const items = batchRef.current;
+      const removed = items?.find((it) => it.id === id);
+      if (!items || !removed) return;
+      if (items.length === 1) return clear();
+      resetBatchRun();
+      setBatchLive(`Removed ${removed.file.name}. ${items.length - 1} remaining.`);
+      setBatch((prev) => prev && prev.filter((it) => it.id !== id));
     },
-    [cancelBatchInspect],
+    [clear, resetBatchRun],
   );
 
   const removeUnsupportedBatchItems = useCallback(() => {
-    setBatch((prev) => {
-      if (!prev) return prev;
-      const next = prev.filter((it) => it.inspecting || canConvertImageToPdf(it.format));
-      if (next.length === 0) {
-        setBatchLive('Removed all unsupported files.');
-        return null;
-      }
-      setBatchLive(`Removed unsupported files. ${next.length} remaining.`);
-      return next;
-    });
-  }, []);
+    const next = batchRef.current?.filter((it) => it.inspecting || canConvertImageToPdf(it.format));
+    if (!next?.length) return clear();
+    resetBatchRun();
+    setBatchLive(`Removed unsupported files. ${next.length} remaining.`);
+    setBatch(next);
+  }, [clear, resetBatchRun]);
 
   const startBatch = useCallback(() => {
     if (!batch || batch.length === 0) return;
@@ -480,9 +431,9 @@ export default function App() {
               prev.phase === 'running'
                 ? {
                     ...prev,
-                    statusText: ev.total
-                      ? `Downloading converter (first time only): ${fmtBytes(ev.loaded)} of ${fmtBytes(ev.total)}`
-                      : `Downloading converter (first time only): ${fmtBytes(ev.loaded)}`,
+                    statusText: ev.loaded === ev.total
+                      ? `Converting image ${ev.index + 1} of ${total}: ${batch[ev.index]!.file.name}`
+                      : `Image ${ev.index + 1} of ${total} · Loading converter · ${fmtBytes(ev.loaded)}${ev.total ? ` of ${fmtBytes(ev.total)}` : ''}`,
                   }
                 : prev,
             );
@@ -511,9 +462,9 @@ export default function App() {
               prev.phase === 'running'
                 ? {
                     ...prev,
-                    statusText: ev.total
-                      ? `Downloading PDF combiner (first time only): ${fmtBytes(ev.loaded)} of ${fmtBytes(ev.total)}`
-                      : `Downloading PDF combiner (first time only): ${fmtBytes(ev.loaded)}`,
+                    statusText: ev.loaded === ev.total
+                      ? `Combining ${total} images into one PDF…`
+                      : `Loading PDF combiner · ${fmtBytes(ev.loaded)}${ev.total ? ` of ${fmtBytes(ev.total)}` : ''}`,
                   }
                 : prev,
             );
@@ -538,16 +489,15 @@ export default function App() {
             break;
           case 'error':
             batchHandle.current = null;
-            if (ev.index !== undefined) {
-              setBatch((prev) =>
-                prev ? prev.map((it, idx) => (idx === ev.index ? { ...it, status: 'failed' } : it)) : prev,
-              );
-            }
+            setBatch((prev) =>
+              prev && prev.map((it, idx) => ({ ...it, status: idx === ev.index ? 'failed' : 'queued' })),
+            );
             setBatchRun({ phase: 'error', progress: null, statusText: '', error: ev.message, result: null });
             setBatchLive(`Failed: ${ev.message}`);
             break;
           case 'cancelled':
             batchHandle.current = null;
+            setBatch((prev) => prev && prev.map((it) => ({ ...it, status: 'queued' })));
             setBatchRun({ phase: 'cancelled', progress: null, statusText: '', result: null });
             setBatchLive('Cancelled.');
             break;

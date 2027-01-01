@@ -35,6 +35,18 @@ describe('edges', () => {
 });
 
 describe('sizing', () => {
+  it('skips the extra thumbnail render in a PDF batch without changing PNG bytes', async () => {
+    const input = svg('<rect width="100%" height="100%" fill="#345678"/>');
+    const normal = await run(input);
+    const batch = await runEngine(engine, {
+      input, name: 'scan.svg', from: 'svg', to: 'png', options: { preview: false },
+    });
+    expect(normal.ctx.previews).toHaveLength(1);
+    expect(batch.ctx.previews).toHaveLength(0);
+    expect(batch.ctx.factsSeen).toEqual(normal.ctx.factsSeen);
+    expect(batch.bytes).toEqual(normal.bytes);
+  });
+
   it('plans: upscale to 1024 on the long side, keep large ones, cap at 8192', () => {
     expect(plan(100, 50).fitTo).toEqual({ mode: 'width', value: 1024 });
     expect(plan(50, 100).fitTo).toEqual({ mode: 'height', value: 1024 });

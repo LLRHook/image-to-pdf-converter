@@ -7,7 +7,7 @@ import type { FormatId } from '../core/formats';
 
 declare const self: DedicatedWorkerGlobalScope;
 
-export type InspectRequest = { blob: Blob; name: string; format?: FormatId };
+export type InspectRequest = { blob: Blob; name: string; format?: FormatId; formatOnly?: boolean };
 export type InspectResponse =
   | { ok: true; format: FormatId | undefined; structure: Awaited<ReturnType<typeof parseStructure>> | null }
   | { ok: false; error: string };
@@ -16,7 +16,7 @@ self.onmessage = async (e: MessageEvent<InspectRequest>) => {
   try {
     const src = blobSource(e.data.blob);
     const format = e.data.format ?? (await sniffFormat(src, e.data.name));
-    const structure = format ? await parseStructure(src, format) : null;
+    const structure = format && !e.data.formatOnly ? await parseStructure(src, format) : null;
     self.postMessage({ ok: true, format, structure } satisfies InspectResponse);
   } catch (err) {
     self.postMessage({ ok: false, error: (err as Error).message } satisfies InspectResponse);

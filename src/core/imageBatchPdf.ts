@@ -92,9 +92,9 @@ export function moveBatchItem<T>(items: readonly T[], from: number, to: number):
   return next;
 }
 
-/** Upfront validation before spawning any worker or downloading wasm. */
-export function validateImageBatch(
-  items: readonly BatchImageInput[],
+/** Check limits using file metadata alone, before inspecting even the first header. */
+export function batchSizeError(
+  items: readonly { file: Blob }[],
   limits: Partial<BatchPdfLimits> = {},
 ): string | null {
   const lim = { ...BATCH_PDF_LIMITS, ...limits };
@@ -102,7 +102,19 @@ export function validateImageBatch(
   if (items.length > lim.maxFiles) {
     return `You selected ${items.length} images; the limit for one PDF is ${lim.maxFiles} images.`;
   }
-  let totalBytes = 0;
+  if (items.reduce((sum, item) => sum + item.file.size, 0) > lim.maxTotalInputBytes) {
+    return `The selected images add up to more than ${fmtBytes(lim.maxTotalInputBytes)}. Remove some images or split them into smaller PDFs.`;
+  }
+  return null;
+}
+
+/** Upfront validation before spawning any conversion worker or downloading wasm. */
+export function validateImageBatch(
+  items: readonly BatchImageInput[],
+  limits: Partial<BatchPdfLimits> = {},
+): string | null {
+  const sizeError = batchSizeError(items, limits);
+  if (sizeError) return sizeError;
   for (const item of items) {
     if (!item.format) {
       return `"${item.name}" could not be identified as an image. Supported formats: ${supportedBatchImageLabels()}.`;
@@ -111,10 +123,6 @@ export function validateImageBatch(
       return `"${item.name}" (${formatInfo(item.format).label}) is not a supported image format for PDF combining. Supported formats: ${supportedBatchImageLabels()}.`;
     }
     if (item.file.size === 0) return `"${item.name}" is empty.`;
-    totalBytes += item.file.size;
-    if (totalBytes > lim.maxTotalInputBytes) {
-      return `The selected images add up to more than ${fmtBytes(lim.maxTotalInputBytes)}. Remove some images or split them into smaller PDFs.`;
-    }
   }
   return null;
 }
@@ -128,18 +136,11 @@ export function runImageBatchToPdf(
   } = {},
 ): BatchPdfHandle {
   const lim = { ...BATCH_PDF_LIMITS, ...options.limits };
-  const snapshot = items.map((it) => ({ ...it }));
   let cancelled = false;
   let settled = false;
   let activeRun: RunHandle | null = null;
-  let activeMerge: Worker | null = null;
-  let pdfs: Blob[] = [];
-
-  let rejectCancel!: (e: Error) => void;
-  const cancelPromise = new Promise<never>((_, rej) => {
-    rejectCancel = rej;
-  });
-  cancelPromise.catch(() => {});
+  let cancelMerge: (() => void) | null = null;
+  const pdfs: Blob[] = [];
 
   const mergeInWorker = (inputs: Blob[]): Promise<{ blob: Blob; pages: number }> =>
     new Promise((resolve, reject) => {
@@ -150,19 +151,18 @@ export function runImageBatchToPdf(
       const w = spawnEngineWorker('engine:mupdf-merge');
       let ended = false;
       let pages = inputs.length;
-      activeMerge = w;
       const finish = () => {
         if (ended) return;
         ended = true;
         w.terminate();
-        if (activeMerge === w) activeMerge = null;
+        cancelMerge = null;
       };
-      onEvent({ type: 'merge-start', total: inputs.length, at: now() });
-      if (cancelled) {
+      cancelMerge = () => {
         finish();
         reject(new Error('Cancelled'));
-        return;
-      }
+      };
+      onEvent({ type: 'merge-start', total: inputs.length, at: now() });
+      if (cancelled) return;
       w.onmessage = (e: MessageEvent<FromWorker>) => {
         if (ended || cancelled) return;
         const m = e.data;
@@ -194,10 +194,19 @@ export function runImageBatchToPdf(
         type: 'merge-pdf',
         job: { inputs, maxPages: lim.maxTotalPages, maxOutputBytes: lim.maxIntermediateBytes },
       };
-      w.postMessage(msg);
+      try {
+        // postMessage takes a structured clone synchronously. Only the worker
+        // needs these blobs while it grafts pages and serializes the result.
+        w.postMessage(msg);
+        inputs.length = 0;
+      } catch (err) {
+        finish();
+        reject(err);
+      }
     });
 
   const done = (async (): Promise<BatchPdfResult> => {
+    const snapshot = items.map((it) => ({ ...it }));
     const validationError = validateImageBatch(snapshot, lim);
     if (validationError) {
       settled = true;
@@ -223,23 +232,29 @@ export function runImageBatchToPdf(
       if (cancelled) throw new Error('Cancelled');
 
       let itemFrames = 1;
-      const handle = runRoute(route, item.file, item.name, (ev) => {
-        if (cancelled) return;
-        if (ev.type === 'asset') {
-          onEvent({ type: 'item-asset', index: i, loaded: ev.loaded, total: ev.total, at: ev.at });
-        } else if (ev.type === 'facts' && ev.facts.kind === 'raster' && ev.facts.frames) {
-          itemFrames = ev.facts.frames;
-        }
-      });
+      const handle = runRoute(
+        route, item.file, item.name,
+        (ev) => {
+          if (cancelled) return;
+          if (ev.type === 'asset') {
+            onEvent({ type: 'item-asset', index: i, loaded: ev.loaded, total: ev.total, at: ev.at });
+          } else if (ev.type === 'facts' && ev.facts.kind === 'raster' && ev.facts.frames) {
+            itemFrames = ev.facts.frames;
+          }
+        },
+        { options: { preview: false } },
+      );
       activeRun = handle;
       let res;
       try {
-        res = await Promise.race([handle.done, cancelPromise]);
+        // runRoute.cancel already rejects done. Racing every item against one
+        // pending promise would keep the completed results alive through merge.
+        res = await handle.done;
       } catch (err) {
         activeRun = null;
         if (cancelled) throw err;
         const msg = `${item.name}: ${err instanceof Error ? err.message : String(err)}`;
-        pdfs = [];
+        pdfs.length = 0;
         settled = true;
         onEvent({ type: 'error', index: i, message: msg, at: now() });
         throw new Error(msg);
@@ -250,7 +265,7 @@ export function runImageBatchToPdf(
       totalEstimatedPages += itemFrames;
       if (totalEstimatedPages > lim.maxTotalPages) {
         const msg = `Combined PDF would exceed ${lim.maxTotalPages} pages (limit ${lim.maxTotalPages}). Split the batch into smaller groups.`;
-        pdfs = [];
+        pdfs.length = 0;
         settled = true;
         onEvent({ type: 'error', index: i, message: msg, at: now() });
         throw new Error(msg);
@@ -259,7 +274,7 @@ export function runImageBatchToPdf(
       intermediateBytes += res.blob.size;
       if (intermediateBytes > lim.maxIntermediateBytes) {
         const msg = `The converted images exceed ${fmtBytes(lim.maxIntermediateBytes)}. Try fewer or smaller images.`;
-        pdfs = [];
+        pdfs.length = 0;
         settled = true;
         onEvent({ type: 'error', index: i, message: msg, at: now() });
         throw new Error(msg);
@@ -280,20 +295,19 @@ export function runImageBatchToPdf(
     if (pdfs.length === 1) {
       finalBlob = new Blob([pdfs[0]!], { type: pdfMime });
       pages = totalEstimatedPages;
-      pdfs = [];
+      pdfs.length = 0;
     } else {
       let merged: { blob: Blob; pages: number };
       try {
-        merged = await Promise.race([mergeInWorker(pdfs), cancelPromise]);
+        merged = await mergeInWorker(pdfs);
       } catch (err) {
-        pdfs = [];
+        pdfs.length = 0;
         if (cancelled) throw err;
         const msg = err instanceof Error ? err.message : String(err);
         settled = true;
         onEvent({ type: 'error', message: msg, at: now() });
         throw new Error(msg);
       }
-      pdfs = [];
       if (cancelled) throw new Error('Cancelled');
       finalBlob = new Blob([merged.blob], { type: pdfMime });
       pages = merged.pages;
@@ -321,11 +335,9 @@ export function runImageBatchToPdf(
       settled = true;
       activeRun?.cancel();
       activeRun = null;
-      activeMerge?.terminate();
-      activeMerge = null;
-      pdfs = [];
+      cancelMerge?.();
+      pdfs.length = 0;
       onEvent({ type: 'cancelled', at: now() });
-      rejectCancel(new Error('Cancelled'));
     },
   };
 }

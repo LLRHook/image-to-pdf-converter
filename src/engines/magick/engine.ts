@@ -327,7 +327,7 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
         channels: colorChannels(first),
         depth: first.depth,
       });
-      preview(first, ctx);
+      if (req.options.preview !== false) preview(first, ctx);
 
       try {
         if (TRANSFORM_TARGETS.has(to)) {

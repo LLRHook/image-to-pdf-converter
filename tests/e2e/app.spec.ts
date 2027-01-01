@@ -264,6 +264,25 @@ test('multi-image to one PDF: reorder, remove, add, combine, verify real PDF pag
   }));
   expect(stores).toEqual({ local: 0, session: 0, idb: 0 });
 
+  // Direct edits must invalidate the download even without clicking "Edit order".
+  await page.evaluate(() => {
+    const revoke = URL.revokeObjectURL.bind(URL);
+    URL.revokeObjectURL = (url) => {
+      if (url.startsWith('blob:')) document.body.dataset.revoked = 'true';
+      revoke(url);
+    };
+  });
+  await page.getByRole('button', { name: 'Move red.png up' }).click();
+  await expect(dl).toHaveCount(0);
+  await expect(page.locator('body')).toHaveAttribute('data-revoked', 'true');
+  await expect(page.locator('.batch-st')).toHaveCount(0);
+  await expect(page.locator('.batch-name')).toHaveText(['red.png', 'blue.png', 'yellow.png']);
+  await page.getByRole('button', { name: /^Combine 3 images/ }).click();
+  await expect(dl).toBeVisible();
+  await page.getByRole('button', { name: 'Remove blue.png' }).click();
+  await expect(dl).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Combine 2 images/ })).toBeEnabled();
+
   // Clear / Start over returns cleanly to hero.
   await page.getByRole('button', { name: /^Start over$/ }).first().click();
   await expect(page.locator('.hero')).toBeVisible();
@@ -281,4 +300,54 @@ test('multi-image batch flags unsupported files clearly and lets the user remove
   await page.getByRole('button', { name: /^Remove 1 unsupported$/ }).click();
   await expect(page.locator('.batch-name')).toHaveText(['ok.png']);
   await expect(page.getByRole('button', { name: /^Combine 1 image into PDF$/ })).toBeEnabled();
+});
+
+test('multi-image inspection waits for file limits, then sniffs all headers with one worker', async ({ page }) => {
+  const workers: string[] = [];
+  page.on('worker', (worker) => workers.push(worker.url()));
+  await page.goto('/');
+  const buffer = makePng(8, 12, 3);
+  await page.locator('input[type=file]').setInputFiles(
+    Array.from({ length: 101 }, (_, i) => ({ name: `scan-${i}.jpg`, mimeType: 'image/jpeg', buffer })),
+  );
+  await expect(page.getByRole('alert')).toContainText('limit for one PDF is 100');
+  await expect(page.getByRole('button', { name: /^Combine 101 images/ })).toBeDisabled();
+  expect(workers).toHaveLength(0);
+  await page.getByRole('button', { name: 'Remove scan-100.jpg' }).click();
+  await expect(page.getByRole('button', { name: /^Combine 100 images/ })).toBeEnabled();
+  await expect(page.locator('.batch-tag', { hasText: 'PNG' })).toHaveCount(100);
+  expect(workers).toHaveLength(1);
+});
+
+test('multi-image cancellation and failure clear stale statuses and keep the editable order', async ({ page }) => {
+  await page.goto('/');
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/core/worker.ts*', async (route) => {
+    await gate;
+    await route.continue().catch(() => {});
+  }, { times: 1 });
+  const buffer = makePng(12, 18, 3);
+  await page.locator('input[type=file]').setInputFiles([
+    { name: 'valid.png', mimeType: 'image/png', buffer },
+    { name: 'truncated.png', mimeType: 'image/png', buffer: buffer.subarray(0, 8) },
+  ]);
+  const combine = page.getByRole('button', { name: /^Combine 2 images/ });
+  try {
+    await combine.click();
+    await expect(page.locator('.batch-status')).toContainText('image 1 of 2');
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  } finally {
+    release();
+  }
+  await expect(page.locator('.batch-st')).toHaveCount(0);
+  await expect(page.locator('.batch-name')).toHaveText(['valid.png', 'truncated.png']);
+  await page.getByRole('button', { name: 'Edit list' }).click();
+  await combine.click();
+  await expect(page.getByRole('alert')).toContainText('truncated.png');
+  await expect(page.locator('.batch-st')).toHaveText(['Failed']);
+  await expect(page.getByRole('button', { name: /^Download/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Remove truncated.png' }).click();
+  await page.getByRole('button', { name: /^Combine 1 image/ }).click();
+  await expect(page.getByRole('button', { name: /^Download valid\.pdf/ })).toBeVisible();
 });
