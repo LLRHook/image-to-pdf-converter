@@ -38,6 +38,11 @@ export interface RunHandle {
   cancel(): void;
 }
 
+/** Single worker entry point so bundlers emit one worker graph, never duplicate chunks. */
+export function spawnEngineWorker(name: string): Worker {
+  return new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name });
+}
+
 export function runRoute(
   route: Route,
   input: Blob,
@@ -51,18 +56,38 @@ export function runRoute(
 ): RunHandle {
   let current: Worker | null = null;
   let cancelled = false;
-  let rejectRun: ((e: Error) => void) | null = null;
+  let settled = false;
+  // Single cancellation promise created before any hop starts, so re-entrant
+  // cancel() inside `hop-start` (on hop 0 or later hops) always settles `done`.
+  let rejectCancel!: (e: Error) => void;
+  const cancelPromise = new Promise<never>((_, rej) => {
+    rejectCancel = rej;
+  });
+  cancelPromise.catch(() => {});
 
   const runHop = (index: number, hop: Hop, blob: Blob): Promise<ConvertResult & { output: Blob }> =>
     new Promise((resolve, reject) => {
-      const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: `engine:${hop.engine}` });
+      if (cancelled) {
+        reject(new Error('Cancelled'));
+        return;
+      }
+      const w = spawnEngineWorker(`engine:${hop.engine}`);
+      let ended = false;
       current = w;
-      onEvent({ type: 'hop-start', hop: index, engine: hop.engine, from: hop.from, to: hop.to, at: now() });
       const finish = () => {
+        if (ended) return;
+        ended = true;
         w.terminate();
         if (current === w) current = null;
       };
+      onEvent({ type: 'hop-start', hop: index, engine: hop.engine, from: hop.from, to: hop.to, at: now() });
+      if (cancelled) {
+        finish();
+        reject(new Error('Cancelled'));
+        return;
+      }
       w.onmessage = (e: MessageEvent<FromWorker>) => {
+        if (ended || cancelled) return;
         const m = e.data;
         if (m.type === 'done') {
           finish();
@@ -75,8 +100,14 @@ export function runRoute(
         } else onEvent({ ...m, hop: index });
       };
       w.onerror = (e) => {
+        if (ended || cancelled) return;
         finish();
         reject(new Error(e.message || 'Worker crashed'));
+      };
+      w.onmessageerror = () => {
+        if (ended || cancelled) return;
+        finish();
+        reject(new Error('Worker message could not be transferred'));
       };
       const msg: ToWorker = {
         type: 'run',
@@ -89,17 +120,16 @@ export function runRoute(
     let blob = input;
     let last: (ConvertResult & { output: Blob }) | null = null;
     for (let i = 0; i < route.hops.length; i++) {
+      if (cancelled) throw new Error('Cancelled');
       const planned = route.hops[i]!;
       const candidates = [planned, ...(options.fallback === false ? [] : alternativesFor(planned))];
+      last = null;
       for (let c = 0; c < candidates.length; c++) {
+        if (cancelled) throw new Error('Cancelled');
         const hop = candidates[c]!;
         try {
-          last = await Promise.race([
-            runHop(i, hop, blob),
-            new Promise<never>((_, rej) => {
-              rejectRun = rej;
-            }),
-          ]);
+          last = await Promise.race([runHop(i, hop, blob), cancelPromise]);
+          if (cancelled) throw new Error('Cancelled');
           break;
         } catch (err) {
           if (cancelled) throw err;
@@ -109,13 +139,16 @@ export function runRoute(
             onEvent({ type: 'fallback', hop: i, fromEngine: hop.engine, toEngine: next.engine, reason: e.message, at: now() });
             continue;
           }
+          settled = true;
           onEvent({ type: 'error', hop: i, message: e.message, at: now() });
           throw e;
         }
       }
+      if (cancelled) throw new Error('Cancelled');
       blob = last!.output;
       onEvent({ type: 'hop-done', hop: i, size: blob.size, at: now() });
     }
+    if (cancelled) throw new Error('Cancelled');
     const ext = last?.ext ?? formatInfo(route.to).exts[0]!;
     const mime = last?.mime ?? formatInfo(route.to).mime;
     const result: RunResult = {
@@ -126,6 +159,7 @@ export function runRoute(
       ext,
       bundle: last?.bundle,
     };
+    settled = true;
     onEvent({ type: 'done', result, at: now() });
     return result;
   })();
@@ -133,12 +167,13 @@ export function runRoute(
   return {
     done,
     cancel() {
-      if (cancelled) return;
+      if (cancelled || settled) return;
       cancelled = true;
+      settled = true;
       current?.terminate();
       current = null;
       onEvent({ type: 'cancelled', at: now() });
-      rejectRun?.(new Error('Cancelled'));
+      rejectCancel(new Error('Cancelled'));
     },
   };
 }

@@ -87,13 +87,14 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
 
 async function run(req: ConvertRequest, ctx: EngineContext, from: string, to: string): Promise<ConvertResult> {
   ctx.stage('read');
-  const bytes = await readBlob(req.input, ctx);
+  let bytes: Uint8Array | null = await readBlob(req.input, ctx);
 
   ctx.stage('decode');
   let data: Json;
   if (from === 'xml') data = parseXml(decodeXml(bytes));
   else if (from === 'yaml') data = parseYaml(decodeText(bytes).text, ctx);
   else data = parseJson(decodeText(bytes).text);
+  bytes = null;
 
   const stats = analyze(data);
   ctx.facts({ kind: 'tree', nodes: stats.nodes, depth: stats.depth });

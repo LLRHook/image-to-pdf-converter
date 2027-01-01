@@ -1,13 +1,9 @@
-import { Zip, ZipDeflate, ZipPassThrough } from 'fflate';
-import type * as MuPdf from 'mupdf';
-// A relative path (not the bare "mupdf/dist/..." specifier) because the package's
-// `exports` map does not expose the wasm file. Vite emits it as a hashed asset.
-import wasmUrl from '../../../node_modules/mupdf/dist/mupdf-wasm.wasm?url';
 import { formatInfo, type FormatId } from '../../core/formats';
 import { fmtBytes } from '../../core/structure/util';
 import type { ConvertRequest, ConvertResult, Engine, EngineContext } from '../../core/types';
 import { HTML_CSP, escapeHtml } from '../pandoc/text';
 import { thumbnailScale } from '../shared/thumbnail';
+import { ZipBuilder } from '../shared/zip';
 import {
   DEFAULT_DPI,
   EPUB_PAGE,
@@ -20,33 +16,7 @@ import {
   MAX_SIDE_PX,
   MIN_DPI,
 } from './meta';
-
-type Mupdf = typeof MuPdf;
-
-let mupdfReady: Promise<Mupdf> | null = null;
-let current: EngineContext | null = null;
-
-/**
- * mupdf's glue reads `globalThis.$libmupdf_wasm_Module` before it starts, so
- * the wasm bytes we downloaded through ctx.fetchAsset go straight in as
- * `wasmBinary`: the library never fetches anything itself.
- */
-function loadMupdf(ctx: EngineContext): Promise<Mupdf> {
-  current = ctx;
-  mupdfReady ??= (async () => {
-    const wasmBinary = await ctx.fetchAsset(wasmUrl);
-    (globalThis as Record<string, unknown>).$libmupdf_wasm_Module = {
-      wasmBinary,
-      print: () => {},
-      printErr: (m: unknown) => current?.log(String(m)),
-    };
-    return (await import('mupdf')) as Mupdf;
-  })().catch((e) => {
-    mupdfReady = null;
-    throw e;
-  });
-  return mupdfReady;
-}
+import { STORE_FLUSH_INTERVAL, flushStore, loadMupdf, type Mupdf } from './runtime';
 
 const fileBase = (name: string) => {
   const dot = name.lastIndexOf('.');
@@ -88,31 +58,6 @@ function scaleFor(width: number, height: number, dpi: number): { scale: number; 
   return { scale, clamped };
 }
 
-/** Collects entries into a ZIP without keeping a second copy of every page. */
-class ZipBuilder {
-  private chunks: Uint8Array[] = [];
-  private zip: Zip;
-  private done = false;
-  size = 0;
-  constructor() {
-    this.zip = new Zip((err, chunk) => {
-      if (err) throw err;
-      this.chunks.push(chunk);
-      this.size += chunk.length;
-    });
-  }
-  add(name: string, data: Uint8Array, compress: boolean) {
-    const f = compress ? new ZipDeflate(name, { level: 6 }) : new ZipPassThrough(name);
-    this.zip.add(f);
-    f.push(data, true);
-  }
-  finish(): Blob {
-    if (!this.done) this.zip.end();
-    this.done = true;
-    return new Blob(this.chunks as BlobPart[], { type: 'application/zip' });
-  }
-}
-
 async function convert(req: ConvertRequest, ctx: EngineContext): Promise<ConvertResult> {
   const { from, to } = req;
   if (from !== 'pdf' && from !== 'epub') throw new Error(`MuPDF cannot read ${from}.`);
@@ -123,7 +68,7 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
   ctx.stage('decode');
   if (req.input.size === 0) throw new Error('The file is empty.');
   if (req.input.size > MAX_INPUT_BYTES) throw new Error(`The file is larger than ${fmtBytes(MAX_INPUT_BYTES)}.`);
-  const bytes = new Uint8Array(await req.input.arrayBuffer());
+  let bytes: Uint8Array | null = new Uint8Array(await req.input.arrayBuffer());
   // mupdf sniffs content and would happily open images, XPS, HTML... as "documents". Only take what was promised.
   const head = new TextDecoder('latin1').decode(bytes.subarray(0, 1024));
   if (from === 'pdf' && !head.includes('%PDF-')) throw new Error('This file is not a PDF: it has no %PDF header.');
@@ -134,6 +79,8 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
   let doc: InstanceType<Mupdf['Document']> | undefined;
   try {
     doc = mupdf.Document.openDocument(bytes, formatInfo(from).mime);
+    // MuPDF copies the input into wasm memory during openDocument; release the JS copy before rendering pages.
+    bytes = null;
     if (from === 'epub' && doc.isPDF()) throw userError('This file is not an EPUB.');
     if (doc.needsPassword()) {
       const pw = typeof req.options.password === 'string' ? req.options.password : '';
@@ -191,6 +138,7 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
         parts.push(piece);
         st.destroy();
         page.destroy();
+        if ((i + 1) % STORE_FLUSH_INTERVAL === 0) flushStore(mupdf);
         if (chars * 2 > MAX_OUTPUT_BYTES) throw userError('The extracted text is too large to hold in the browser.');
         done(i);
       }
@@ -221,6 +169,7 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
         writer.endPage();
         dev.destroy();
         page.destroy();
+        if ((i + 1) % STORE_FLUSH_INTERVAL === 0) flushStore(mupdf);
         done(i);
       }
       writer.close();
@@ -255,10 +204,12 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
         const { scale, clamped: was } = scaleFor(c - a, d - b, dpi);
         if (was) clamped++;
         const pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
-        data = (to === 'png' ? pix.asPNG() : pix.asJPEG(90, false)).slice();
+        // asPNG/asJPEG already copy out of wasm memory into a standalone Uint8Array (via fromBuffer).
+        data = to === 'png' ? pix.asPNG() : pix.asJPEG(90, false);
         pix.destroy();
       }
       page.destroy();
+      if ((i + 1) % STORE_FLUSH_INTERVAL === 0) flushStore(mupdf);
       held += data.length;
       if (held > MAX_OUTPUT_BYTES) throw userError(`The pages add up to more than ${fmtBytes(MAX_OUTPUT_BYTES)}. Try a lower DPI or convert fewer pages.`);
       const name = `${base}-${pageNo(i)}.${info.exts[0]}`;
@@ -277,7 +228,16 @@ async function convert(req: ConvertRequest, ctx: EngineContext): Promise<Convert
   } catch (err) {
     throw explain(err, from);
   } finally {
-    doc?.destroy();
+    try {
+      doc?.destroy();
+    } catch {
+      /* never mask the original error if wasm trapped */
+    }
+    try {
+      flushStore(mupdf);
+    } catch {
+      /* never mask the original error if wasm trapped */
+    }
   }
 }
 

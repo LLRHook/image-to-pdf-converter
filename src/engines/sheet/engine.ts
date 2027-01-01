@@ -8,12 +8,12 @@
  * (true prefixes CSV/TSV text that starts with = + - @ with an apostrophe),
  * `header` (false: JSON output is an array of arrays instead of row objects).
  */
-import { zipSync } from 'fflate';
 import { formatInfo, type FormatId } from '../../core/formats';
 import { fmtN } from '../../core/structure/text';
 import type { ConvertRequest, ConvertResult, Engine, EngineContext } from '../../core/types';
 import { assertInputSize, decodeText, readBlob } from '../shared/io';
-import { DELIM, parseDelimited, serializeDelimited } from './csv';
+import { ZipBuilder } from '../shared/zip';
+import { DELIM, forEachDelimitedChunk, parseDelimited, tablesHaveNonAscii } from './csv';
 import { jsonToTables, jsonWorkUnits, tablesToJsonParts } from './json';
 import {
   type Cell,
@@ -112,7 +112,7 @@ async function run(
 ): Promise<ConvertResult> {
   /* ---- read ---- */
   ctx.stage('read');
-  const bytes = await readBlob(req.input, ctx);
+  let bytes: Uint8Array | null = await readBlob(req.input, ctx);
 
   /* ---- decode ---- */
   ctx.stage('decode');
@@ -122,6 +122,7 @@ async function run(
 
   if (fromKind === 'book') {
     book = readWorkbook(bytes, from as 'xlsx' | 'xls' | 'ods', toBook);
+    bytes = null;
     if (!toBook && !book.sheets.some((s) => s.nonEmpty)) throw new Error('The workbook has no data to convert.');
     const dataRows = book.sheets.reduce((n, s) => n + s.dataRows, 0);
     const dataCols = book.sheets.reduce((n, s) => Math.max(n, s.dataCols), 0);
@@ -134,6 +135,7 @@ async function run(
     }
   } else if (fromKind === 'text') {
     const { text, encoding } = decodeText(bytes);
+    bytes = null;
     if (encoding === 'Windows-1252') ctx.log('The file is not valid UTF-8; read as Windows-1252.');
     const parsed = parseDelimited(text, from as 'csv' | 'tsv', (f) => ctx.progress(f), {
       rows: toBook ? LIMITS.rows : undefined,
@@ -144,6 +146,7 @@ async function run(
     setFactsAndPreview(ctx, tables);
   } else {
     const { text } = decodeText(bytes);
+    bytes = null;
     try {
       json = JSON.parse(text);
     } catch (e) {
@@ -157,6 +160,7 @@ async function run(
     const live = book!.sheets.filter((s) => s.nonEmpty);
     const step = counter(ctx, live.reduce((n, s) => n + s.dataRows, 0));
     tables = live.map((s) => sheetToTable(s, book!.date1904, step));
+    book = null;
   } else if (fromKind === 'text' && (toBook || to === 'json')) {
     ctx.stage('transform');
     const t = tables[0]!;
@@ -185,6 +189,7 @@ async function run(
   if (toBook) {
     if (book) prepareForOdsIf(book, to);
     const wb = book ? book.wb : tablesToWorkbook(tables, to as 'xlsx' | 'ods', () => {});
+    tables = [];
     const out = writeWorkbook(wb, to as 'xlsx' | 'ods');
     return { output: out, ext: info.exts[0]!, mime: info.mime };
   }
@@ -193,6 +198,7 @@ async function run(
     const live = tables.filter((t) => t.rows.length > 0 || tables.length === 1);
     const step = counter(ctx, live.reduce((n, t) => n + t.rows.length, 0));
     const parts = tablesToJsonParts(live.length ? live : tables, opts.header, step);
+    tables = [];
     return { output: new Blob(parts, { type: info.mime }), ext: 'json', mime: info.mime };
   }
 
@@ -200,25 +206,43 @@ async function run(
   const delimiter = DELIM[to as 'csv' | 'tsv'];
   const newline = to === 'csv' ? '\r\n' : '\n';
   const live = fromKind === 'text' ? tables : tables.filter((t) => !tableIsEmpty(t));
+  tables = [];
   if (live.length === 0) throw new Error('There is no data to convert.');
   const step = counter(ctx, live.reduce((n, t) => n + t.rows.length, 0));
-  const rendered = live.map((t) => serializeDelimited(t, delimiter, newline, opts.escapeFormulae, step));
-  const wantBom = to === 'csv' && (opts.bom === true || (opts.bom === 'auto' && rendered.some((parts) => parts.some(hasNonAscii))));
 
-  if (fromKind !== 'text') ctx.stage('package');
   if (live.length === 1) {
-    const parts = rendered[0]!;
-    return { output: new Blob(wantBom ? ['﻿', ...parts] : parts, { type: info.mime }), ext: info.exts[0]!, mime: info.mime };
+    const parts: string[] = [];
+    let sawNonAscii = false;
+    const checkAscii = to === 'csv' && opts.bom === 'auto';
+    forEachDelimitedChunk(live[0]!, delimiter, newline, opts.escapeFormulae, step, (chunk) => {
+      if (checkAscii && !sawNonAscii && hasNonAscii(chunk)) sawNonAscii = true;
+      parts.push(chunk);
+    });
+    live[0]!.rows = [];
+    const wantBom = to === 'csv' && (opts.bom === true || (opts.bom === 'auto' && sawNonAscii));
+    if (fromKind !== 'text') ctx.stage('package');
+    return { output: new Blob(wantBom ? ['\uFEFF', ...parts] : parts, { type: info.mime }), ext: info.exts[0]!, mime: info.mime };
   }
+
+  // Stream each sheet chunk-by-chunk directly into ZIP deflate so uncompressed sheets never pile up in RAM.
+  const wantBom = to === 'csv' && (opts.bom === true || (opts.bom === 'auto' && tablesHaveNonAscii(live)));
+  const bomBytes = wantBom ? new Uint8Array([0xef, 0xbb, 0xbf]) : null;
   const enc = new TextEncoder();
   const used = new Set<string>();
-  const files: Record<string, Uint8Array> = {};
-  live.forEach((t, i) => {
-    const text = (wantBom ? '﻿' : '') + rendered[i]!.join('');
-    files[safeFileName(t.name, used, info.exts[0]!, i)] = enc.encode(text);
-  });
-  const zip = zipSync(files, { level: 6 });
-  return { output: zip, ext: 'zip', mime: 'application/zip', bundle: { count: live.length, ext: info.exts[0]! } };
+  const zip = new ZipBuilder();
+  for (let i = 0; i < live.length; i++) {
+    const t = live[i]!;
+    const entry = zip.open(safeFileName(t.name, used, info.exts[0]!, i), true);
+    if (bomBytes) entry.push(bomBytes, false);
+    forEachDelimitedChunk(t, delimiter, newline, opts.escapeFormulae, step, (chunk) => {
+      entry.push(enc.encode(chunk), false);
+    });
+    entry.push(new Uint8Array(0), true);
+    // Release sheet rows immediately once deflated into the ZIP stream.
+    t.rows = [];
+  }
+  if (fromKind !== 'text') ctx.stage('package');
+  return { output: zip.finish(), ext: 'zip', mime: 'application/zip', bundle: { count: live.length, ext: info.exts[0]! } };
 }
 
 function prepareForOdsIf(book: WbSource, to: FormatId) {

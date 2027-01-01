@@ -6,6 +6,14 @@ assembled.
 
 **Live:** https://llrhook.github.io/image-to-pdf-converter/
 
+## Turn scans into a single PDF
+
+1. Choose or drop several images together. Each appears in the page queue.
+2. Use the move buttons to put receipts or scans in reading order. Remove unwanted entries or use **Add images** to append more.
+3. Choose **Combine** and download `images.pdf`. You can cancel during processing and start again.
+
+One image is converted at a time. A batch accepts up to 100 images and 256 MiB of input, with a 512 MiB limit on intermediate PDFs and 500 pages in the result. A device can run out of memory below those limits. Split a large job into smaller batches if that happens. Unsupported files can be removed without rebuilding the list.
+
 ## Privacy model
 
 Nothing you convert leaves your device, and nothing is kept.

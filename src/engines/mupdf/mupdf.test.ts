@@ -319,4 +319,21 @@ describe('assets', () => {
     // initialised once per worker; the first file-level context fetched it
     expect(ctx.stages[0]).toBe('load');
   });
+
+  it('multi-page batch across store-flush boundaries preserves exact page order and pixel integrity', async () => {
+    const twenty = makePdf(Array.from({ length: 20 }, (_, i) => ({ w: 200, h: 150, text: [`Page ${i + 1}`] })));
+    const { res, ctx, out } = await run('pdf', 'png', twenty, { dpi: 36 }, 'batch.pdf');
+    expect(res.bundle).toEqual({ count: 20, ext: 'png' });
+    const files = unzipSync(out);
+    const names = Object.keys(files);
+    expect(names).toEqual(Array.from({ length: 20 }, (_, i) => `batch-${String(i + 1).padStart(2, '0')}.png`));
+    const p1 = decodePng(files['batch-01.png']!);
+    const p20 = decodePng(files['batch-20.png']!);
+    expect([p1.width, p1.height]).toEqual([100, 75]);
+    expect([p20.width, p20.height]).toEqual([100, 75]);
+    // Distinct pages produce distinct rendered ink pixels.
+    expect(Buffer.from(files['batch-01.png']!).equals(Buffer.from(files['batch-20.png']!))).toBe(false);
+    expect(ctx.progressValues).toHaveLength(20);
+    expect(ctx.progressValues.at(-1)).toBe(1);
+  });
 });

@@ -64,6 +64,104 @@ function cellString(c: Cell, escapeFormulae: boolean): string {
   return s;
 }
 
+/**
+ * Quote one delimited field matching PapaParse's `unparse(..., { quotes: false })`
+ * rules: quote when containing the delimiter, `"`, `\r`, `\n`, BOM, or leading/trailing space.
+ */
+function formatField(s: string, delimiter: string): string {
+  const len = s.length;
+  if (len === 0) return '';
+  let needsQuotes = s.charCodeAt(0) === 32 || s.charCodeAt(len - 1) === 32;
+  let hasQuote = false;
+  const dCode = delimiter.charCodeAt(0);
+  if (!needsQuotes) {
+    for (let i = 0; i < len; i++) {
+      const ch = s.charCodeAt(i);
+      if (ch === 34) {
+        needsQuotes = true;
+        hasQuote = true;
+        break;
+      }
+      if (ch === dCode || ch === 10 || ch === 13 || ch === 0xfeff) {
+        needsQuotes = true;
+      }
+    }
+  } else {
+    hasQuote = s.includes('"');
+  }
+  if (!needsQuotes) return s;
+  return `"${hasQuote ? s.replace(/"/g, '""') : s}"`;
+}
+
+/** Zero-allocation scan for any non-ASCII character across tables (used for CSV BOM auto-detection). */
+export function tablesHaveNonAscii(tables: readonly Table[]): boolean {
+  for (const t of tables) {
+    const rows = t.rows;
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r]!;
+      for (let c = 0; c < row.length; c++) {
+        const cell = row[c];
+        if (typeof cell !== 'string') continue;
+        for (let i = 0; i < cell.length; i++) {
+          if (cell.charCodeAt(i) > 127) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Maximum buffered characters before flushing a delimited text chunk (bounds string size on wide tables). */
+const MAX_CHUNK_CHARS = 1024 * 1024;
+
+/**
+ * Stream a table as delimited text chunks (up to 5,000 rows or ~1 MiB per chunk) so callers
+ * can write straight into a Blob or a streaming ZIP without holding all sheets in RAM or
+ * exceeding V8 string length limits on wide tables.
+ */
+export function forEachDelimitedChunk(
+  table: Table,
+  delimiter: string,
+  newline: string,
+  escapeFormulae: boolean,
+  onRows: (n: number) => void,
+  onChunk: (chunk: string) => void,
+): void {
+  const rows = table.rows;
+  if (rows.length === 0) return;
+  const BATCH = 5000;
+  const lines: string[] = [];
+  let lineChars = 0;
+  const flush = () => {
+    if (lines.length === 0) return;
+    const count = lines.length;
+    onChunk(lines.join(newline) + newline);
+    lines.length = 0;
+    lineChars = 0;
+    onRows(count);
+  };
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r]!;
+    const len = row.length;
+    let line: string;
+    if (len === 0) {
+      line = '';
+    } else if (len === 1) {
+      line = formatField(cellString(row[0]!, escapeFormulae), delimiter);
+    } else {
+      const fields = new Array<string>(len);
+      for (let c = 0; c < len; c++) fields[c] = formatField(cellString(row[c]!, escapeFormulae), delimiter);
+      line = fields.join(delimiter);
+    }
+    const pieceLen = line.length + newline.length;
+    if (lines.length > 0 && lineChars + pieceLen > MAX_CHUNK_CHARS) flush();
+    lines.push(line);
+    lineChars += pieceLen;
+    if (lines.length >= BATCH || lineChars >= MAX_CHUNK_CHARS) flush();
+  }
+  flush();
+}
+
 /** Serialize a table as delimited text; progress is rows written / `totalRows`. */
 export function serializeDelimited(
   table: Table,
@@ -73,19 +171,7 @@ export function serializeDelimited(
   onRows: (n: number) => void,
 ): string[] {
   const parts: string[] = [];
-  const rows = table.rows;
-  const BATCH = 5000;
-  for (let i = 0; i < rows.length; i += BATCH) {
-    const batch: string[][] = [];
-    const end = Math.min(rows.length, i + BATCH);
-    for (let r = i; r < end; r++) batch.push(rows[r]!.map((c) => cellString(c, escapeFormulae)));
-    parts.push(
-      Papa.unparse(batch, { delimiter, newline, quotes: false, skipEmptyLines: false }),
-      end < rows.length ? newline : '',
-    );
-    onRows(end - i);
-  }
-  if (rows.length > 0) parts.push(newline);
+  forEachDelimitedChunk(table, delimiter, newline, escapeFormulae, onRows, (chunk) => parts.push(chunk));
   return parts;
 }
 

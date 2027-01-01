@@ -2,6 +2,8 @@ import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as mupdf from 'mupdf';
+import { encodePng, solidRaster } from '../../src/engines/magick/test-utils';
 import { CSV, makePng } from './fixtures';
 
 /** Every request the page (and its workers) makes, so privacy can be asserted. */
@@ -100,4 +102,183 @@ test('input structure is drawn before converting (real PNG chunks)', async ({ pa
   await expect(page.locator('.picker')).toBeVisible();
   // The canvas label is the live description; the picker proves sniffing worked.
   await expect(page.locator('.picker-head')).toContainText('PNG');
+});
+
+test('cancellation and rapid file switch leave UI clean with zero off-origin requests', async ({ page, baseURL }) => {
+  const net = watchNetwork(page);
+  await page.goto('/');
+
+  // Hold the engine script while the real Cancel control is actionable.
+  // A fast browser may otherwise finish encoding before the click lands.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/core/worker.ts*', async (route) => {
+    await gate;
+    await route.continue().catch(() => {}); // Cancel can terminate the request.
+  }, { times: 1 });
+  await page.locator('input[type=file]').setInputFiles({ name: 'first.png', mimeType: 'image/png', buffer: makePng(1024, 768, 6) });
+  await expect(page.locator('.picker')).toBeVisible();
+  await page.getByRole('button', { name: /^AVIF/ }).first().click();
+  await page.getByRole('button', { name: /^Convert to AVIF/ }).click();
+  const cancelBtn = page.getByRole('button', { name: /^Cancel$/ });
+  try {
+    await expect(cancelBtn).toBeVisible({ timeout: 30_000 });
+    await cancelBtn.click({ timeout: 10_000 });
+  } finally {
+    release();
+  }
+  await expect(page.getByRole('button', { name: /^Start over$/ })).toBeVisible();
+  await page.getByRole('button', { name: /^Start over$/ }).click();
+
+  // Immediately load a new file and convert it to verify stale output/inspect never overwrites the new run.
+  await page.locator('input[type=file]').setInputFiles({ name: 'second.csv', mimeType: 'text/csv', buffer: Buffer.from(CSV) });
+  await expect(page.locator('.picker-head')).toContainText('CSV');
+  await page.getByRole('button', { name: /^JSON/ }).first().click();
+  await page.getByRole('button', { name: /^Convert to JSON/ }).click();
+  const dl = page.getByRole('button', { name: /^Download second\.json/ });
+  await expect(dl).toBeVisible({ timeout: 60_000 });
+
+  const origin = new URL(baseURL!).origin;
+  expect(net.filter((r) => !r.url.startsWith(origin) && !r.url.startsWith('blob:') && !r.url.startsWith('data:'))).toEqual([]);
+  expect(net.filter((r) => r.method !== 'GET' || r.hasBody)).toEqual([]);
+});
+
+test('input inspection survives an immediate conversion and corrects a misnamed file format', async ({ page, baseURL }) => {
+  const net = watchNetwork(page);
+  let delayed = false;
+  await page.route('**/inspect.worker*', async (route) => {
+    if (!delayed) {
+      delayed = true;
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+    await route.continue();
+  });
+
+  await page.goto('/');
+  // Real PNG bytes with a misleading .jpg extension.
+  await page.locator('input[type=file]').setInputFiles({ name: 'misnamed.jpg', mimeType: 'image/jpeg', buffer: makePng(64, 64, 3) });
+  await expect(page.locator('.picker-head')).toContainText('JPEG');
+
+  // Start converting immediately while input inspection is still in-flight.
+  await page.getByRole('button', { name: /^WebP/ }).first().click();
+  await page.getByRole('button', { name: /^Convert to WebP/ }).click();
+  await expect(page.getByRole('button', { name: /^Convert again$/ })).toBeVisible({ timeout: 60_000 });
+
+  // Returning to the picker must show the real sniffed PNG format, not the stale JPEG guess.
+  await page.getByRole('button', { name: /^Convert again$/ }).click();
+  await expect(page.locator('.picker-head')).toContainText('PNG', { timeout: 15_000 });
+
+  const origin = new URL(baseURL!).origin;
+  expect(net.filter((r) => !r.url.startsWith(origin) && !r.url.startsWith('blob:') && !r.url.startsWith('data:'))).toEqual([]);
+  expect(net.filter((r) => r.method !== 'GET' || r.hasBody)).toEqual([]);
+});
+
+test('multi-image to one PDF: reorder, remove, add, combine, verify real PDF page order & visual fidelity, zero off-origin traffic', async ({
+  page,
+  baseURL,
+}) => {
+  const net = watchNetwork(page);
+  const solidPng = (w: number, h: number, rgba: [number, number, number, number]) =>
+    Buffer.from(encodePng(solidRaster(w, h, rgba)));
+
+  const red = solidPng(80, 50, [220, 30, 30, 255]);
+  const green = solidPng(60, 90, [30, 200, 40, 255]);
+  const blue = solidPng(100, 60, [30, 50, 220, 255]);
+  const yellow = solidPng(70, 70, [230, 210, 20, 255]);
+
+  await page.goto('/');
+  await page.locator('input[type=file]').setInputFiles([
+    { name: 'red.png', mimeType: 'image/png', buffer: red },
+    { name: 'green.png', mimeType: 'image/png', buffer: green },
+    { name: 'blue.png', mimeType: 'image/png', buffer: blue },
+  ]);
+
+  await expect(page.locator('.batch')).toBeVisible();
+  await expect(page.locator('.batch-formats')).toContainText('PNG');
+  await expect(page.locator('.batch-formats')).toContainText('SVG');
+  const names = () => page.locator('.batch-name').allTextContents();
+  await expect(page.locator('.batch-name')).toHaveText(['red.png', 'green.png', 'blue.png']);
+
+  // Wait until initial sniffing finishes so buttons & format tags are settled.
+  await expect(page.getByRole('button', { name: /^Combine 3 images into PDF$/ })).toBeEnabled({ timeout: 30_000 });
+
+  // Move blue.png to page 1 using accessible keyboard-focusable controls.
+  await page.getByRole('button', { name: 'Move blue.png up' }).click();
+  await page.getByRole('button', { name: 'Move blue.png up' }).click();
+  expect(await names()).toEqual(['blue.png', 'red.png', 'green.png']);
+
+  // Remove green.png and add yellow.png via "Add images".
+  await page.getByRole('button', { name: 'Remove green.png' }).click();
+  expect(await names()).toEqual(['blue.png', 'red.png']);
+
+  const chooser = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'Add images' }).click();
+  await (await chooser).setFiles([{ name: 'yellow.png', mimeType: 'image/png', buffer: yellow }]);
+  await expect(page.locator('.batch-name')).toHaveText(['blue.png', 'red.png', 'yellow.png']);
+  await expect(page.getByRole('button', { name: /^Combine 3 images into PDF$/ })).toBeEnabled({ timeout: 30_000 });
+
+  // Combine into one PDF and download.
+  await page.getByRole('button', { name: /^Combine 3 images into PDF$/ }).click();
+  const dl = page.getByRole('button', { name: /^Download images\.pdf/ });
+  await expect(dl).toBeVisible({ timeout: 120_000 });
+
+  const saved = page.waitForEvent('download');
+  await dl.click({ noWaitAfter: true });
+  const download = await saved;
+  expect(download.suggestedFilename()).toBe('images.pdf');
+
+  // Inspect the real PDF with MuPDF: verify page count, dimensions, order, and rendered pixel colors.
+  const pdfBytes = new Uint8Array(readFileSync((await download.path())!));
+  expect(Buffer.from(pdfBytes.subarray(0, 5)).toString('latin1')).toBe('%PDF-');
+  const doc = mupdf.Document.openDocument(pdfBytes, 'application/pdf');
+  try {
+    expect(doc.countPages()).toBe(3);
+    const expected: Array<{ w: number; h: number; rgb: [number, number, number] }> = [
+      { w: 100, h: 60, rgb: [30, 50, 220] }, // page 1: blue
+      { w: 80, h: 50, rgb: [220, 30, 30] }, // page 2: red
+      { w: 70, h: 70, rgb: [230, 210, 20] }, // page 3: yellow
+    ];
+    for (let i = 0; i < expected.length; i++) {
+      const pg = doc.loadPage(i);
+      const [x0, y0, x1, y1] = pg.getBounds();
+      expect([Math.round(x1 - x0), Math.round(y1 - y0)]).toEqual([expected[i]!.w, expected[i]!.h]);
+      const pix = pg.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false);
+      const px = pix.getPixels();
+      const o = (Math.floor(pix.getHeight() / 2) * pix.getWidth() + Math.floor(pix.getWidth() / 2)) * 3;
+      expect([px[o], px[o + 1], px[o + 2]]).toEqual(expected[i]!.rgb);
+      pix.destroy();
+      pg.destroy();
+    }
+  } finally {
+    doc.destroy();
+  }
+
+  // Privacy & zero persistence checks.
+  const origin = new URL(baseURL!).origin;
+  expect(net.filter((r) => !r.url.startsWith(origin) && !r.url.startsWith('blob:') && !r.url.startsWith('data:'))).toEqual([]);
+  expect(net.filter((r) => r.method !== 'GET' || r.hasBody)).toEqual([]);
+  const stores = await page.evaluate(async () => ({
+    local: localStorage.length,
+    session: sessionStorage.length,
+    idb: 'databases' in indexedDB ? (await indexedDB.databases()).length : 0,
+  }));
+  expect(stores).toEqual({ local: 0, session: 0, idb: 0 });
+
+  // Clear / Start over returns cleanly to hero.
+  await page.getByRole('button', { name: /^Start over$/ }).first().click();
+  await expect(page.locator('.hero')).toBeVisible();
+});
+
+test('multi-image batch flags unsupported files clearly and lets the user remove them', async ({ page }) => {
+  await page.goto('/');
+  await page.locator('input[type=file]').setInputFiles([
+    { name: 'ok.png', mimeType: 'image/png', buffer: makePng(32, 32, 3) },
+    { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello world\n') },
+  ]);
+
+  await expect(page.locator('.batch-notice')).toContainText('notes.txt');
+  await expect(page.getByRole('button', { name: /^Combine 2 images into PDF$/ })).toBeDisabled();
+  await page.getByRole('button', { name: /^Remove 1 unsupported$/ }).click();
+  await expect(page.locator('.batch-name')).toHaveText(['ok.png']);
+  await expect(page.getByRole('button', { name: /^Combine 1 image into PDF$/ })).toBeEnabled();
 });

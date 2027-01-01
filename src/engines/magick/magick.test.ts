@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ImageMagick,
   MagickFormat,
@@ -481,5 +481,51 @@ describe('asset loading', () => {
     expect(r.ext).toBe('bmp');
     // initMagick is memoised per worker; the first test file context fetched it
     expect(ctx.stages[0]).toBe('load');
+  });
+
+  it('skips coalesce on single-frame WebP while still coalescing animated WebP and all GIFs (preserving 24-bit BMP, 32-bit ICO, RGB PDF)', async () => {
+    const webpSrc = sources.get('webp')!;
+    const webpRef = decodeAll(webpSrc)[0]!;
+    const coalesceSpy = vi.spyOn(MagickImageCollection.prototype, 'coalesce');
+    try {
+      const stillWebp = await run('webp', 'png', webpSrc);
+      expect(compare(webpRef, decodePng(stillWebp.out)).max).toBe(0);
+      expect(coalesceSpy).not.toHaveBeenCalled();
+
+      // Still opaque GIF must coalesce so palette images are promoted to true colour.
+      const opaqueGif = encodeWith(solidRaster(60, 40, [40, 120, 200, 255]), MagickFormat.Gif);
+      const bmp = await run('gif', 'bmp', opaqueGif);
+      expect(coalesceSpy).toHaveBeenCalledTimes(1);
+      const bmpView = new DataView(bmp.out.buffer, bmp.out.byteOffset, bmp.out.byteLength);
+      expect(bmpView.getUint16(28, true)).toBe(24); // 24-bit BMP
+      expect(bmpView.getUint32(30, true)).toBe(0); // BI_RGB uncompressed (not RLE8)
+
+      const ico = await run('gif', 'ico', opaqueGif);
+      const icoView = new DataView(ico.out.buffer, ico.out.byteOffset, ico.out.byteLength);
+      const icoBpp = icoView.getUint16(12, true);
+      const icoOff = icoView.getUint32(18, true);
+      // Either 32 bpp in ICONDIRENTRY/DIB or PNG-in-ICO (always RGBA).
+      const isPngIco = ico.out[icoOff] === 0x89 && ico.out[icoOff + 1] === 0x50;
+      const dibBpp = isPngIco ? 32 : icoView.getUint16(icoOff + 14, true);
+      expect(icoBpp || dibBpp).toBe(32);
+
+      const pdf = await run('gif', 'pdf', opaqueGif);
+      const pdfLatin = Buffer.from(pdf.out).toString('latin1');
+      expect(pdfLatin).toContain('/DeviceRGB');
+      expect(pdfLatin).not.toContain('/Indexed');
+
+      // Animated 2-frame WebP must still coalesce.
+      coalesceSpy.mockClear();
+      const col = MagickImageCollection.create();
+      col.push(MagickImage.create(solidRaster(16, 12, [255, 0, 0, 255]).rgba, new MagickReadSettings({ format: MagickFormat.Rgba, width: 16, height: 12, depth: 8 })));
+      col.push(MagickImage.create(solidRaster(16, 12, [0, 255, 0, 255]).rgba, new MagickReadSettings({ format: MagickFormat.Rgba, width: 16, height: 12, depth: 8 })));
+      const animWebp = col.write(MagickFormat.WebP, (d) => d.slice());
+      col.dispose();
+      const animGif = await run('webp', 'gif', animWebp);
+      expect(coalesceSpy).toHaveBeenCalledTimes(1);
+      expect(decodeAll(animGif.out)).toHaveLength(2);
+    } finally {
+      coalesceSpy.mockRestore();
+    }
   });
 });

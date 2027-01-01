@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
 import { unzipSync, zipSync, strFromU8, strToU8 } from 'fflate';
 import { runEngine, testContext } from '../../core/testing';
 import type { FormatId } from '../../core/formats';
 import { expandEdges } from '../../core/graph';
+import { serializeDelimited } from './csv';
 import { edges, stagesFor } from './edges';
 import engine from './engine';
 import { scanZip } from './guard';
-import { inferCell, LIMITS } from './model';
+import { tablesToJsonParts } from './json';
+import { inferCell, LIMITS, type Table } from './model';
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -566,5 +569,110 @@ describe('edges', () => {
       expect(new Set(labels).size).toBe(labels.length);
       expect(labels.every((l) => l.length > 8)).toBe(true);
     }
+  });
+});
+
+/* ------------------------------------------- large batches & memory bounds */
+
+describe('large-batch serialization and streaming bounds', () => {
+  it('multi-sheet JSON with >130,000 rows per sheet succeeds without call-stack overflow and bounds Blob part count', () => {
+    const makeRows = (n: number) => {
+      const rows = new Array(n + 1);
+      rows[0] = ['id', 'label'];
+      for (let i = 0; i < n; i++) rows[i + 1] = [i, `r${i}`];
+      return rows;
+    };
+    const tables: Table[] = [
+      { name: 'Alpha', rows: makeRows(130_000), cols: 2 },
+      { name: 'Beta', rows: makeRows(130_000), cols: 2 },
+    ];
+    let reported = 0;
+    const parts = tablesToJsonParts(tables, true, (n) => {
+      reported += n;
+    });
+    expect(reported).toBe(260_002);
+    // Batched in 2048-row chunks rather than 1 string per row (previously >260k parts and RangeError).
+    expect(parts.length).toBeLessThan(300);
+    const text = parts.join('');
+    expect(text.startsWith('{\n  "Alpha": [\n')).toBe(true);
+    expect(text).toContain('"Beta": [\n');
+    expect(text).toContain('{"id":129999,"label":"r129999"}');
+    expect(text.endsWith('}\n')).toBe(true);
+  });
+
+  it('serializeDelimited matches Papa.unparse byte-for-byte across quoting edge cases', () => {
+    const rawRows = [
+      ['plain', 'with,comma', 'with\ttab', 'with "quote"', 'two\nlines', 'cr\rline'],
+      [' leading', 'trailing ', ' both ', '\ufeffbom', '', '123'],
+      ['=1+1', '+2', '-5', '@cmd', 'true', 'normal'],
+    ];
+    const table: Table = { name: 'Edge', rows: rawRows, cols: 6 };
+    for (const [delim, nl] of [[',', '\r\n'], ['\t', '\n']] as const) {
+      const got = serializeDelimited(table, delim, nl, false, () => {}).join('');
+      const expected = Papa.unparse(rawRows, { delimiter: delim, newline: nl, quotes: false, skipEmptyLines: false }) + nl;
+      expect(got).toBe(expected);
+    }
+  });
+
+  it('streaming multi-sheet CSV ZIP preserves sheet order, exact chunk boundaries (>5k rows/sheet), and BOM', async () => {
+    const makeSheet = (tag: string, n: number, nonAscii = false) =>
+      Array.from({ length: n }, (_, i) => ({
+        idx: i,
+        tag: nonAscii && i === n - 1 ? `${tag}-café` : tag,
+        text: `val, "${i}"`,
+      }));
+    const payload = JSON.stringify({
+      First: makeSheet('A', 6_200),
+      Second: makeSheet('B', 6_200, true),
+      Third: makeSheet('C', 1_500),
+    });
+    const { result, bytes, ctx } = await run('json', 'csv', payload);
+    expect(result.ext).toBe('zip');
+    expect(result.bundle).toEqual({ count: 3, ext: 'csv' });
+    expect(ctx.stages).toEqual(['read', 'decode', 'transform', 'encode', 'package']);
+    expect(ctx.progressValues.at(-1)).toBe(1);
+    const files = unzipSync(bytes);
+    expect(Object.keys(files)).toEqual(['First.csv', 'Second.csv', 'Third.csv']);
+    for (const f of Object.values(files)) {
+      expect(Array.from(f.slice(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+    }
+    const firstLines = strFromU8(files['First.csv']!.slice(3)).trimEnd().split('\r\n');
+    expect(firstLines).toHaveLength(6_201);
+    expect(firstLines[1]).toBe('0,A,"val, ""0"""');
+    expect(firstLines[6_200]).toBe('6199,A,"val, ""6199"""');
+    const secondLines = strFromU8(files['Second.csv']!.slice(3)).trimEnd().split('\r\n');
+    expect(secondLines[6_200]).toBe('6199,B-café,"val, ""6199"""');
+  });
+
+  it('wide tables flush JSON and CSV chunks by character budget (no Invalid string length)', () => {
+    const cols = 14_000;
+    const header = Array.from({ length: cols }, (_, c) => `column_${String(c).padStart(8, '0')}`);
+    const dataRow = new Array<number>(cols).fill(0);
+
+    // 40 rows x 14,000 cols (~11 MB of JSON in <2,048 rows) must flush into ~1 MiB chunks.
+    const jsonTable: Table = { name: 'Wide', rows: [header, ...Array.from({ length: 40 }, () => dataRow)], cols };
+    let jsonReported = 0;
+    const jsonParts = tablesToJsonParts([jsonTable], true, (n) => {
+      jsonReported += n;
+    });
+    expect(jsonReported).toBe(41);
+    expect(jsonParts.length).toBeGreaterThan(8);
+    expect(Math.max(...jsonParts.map((p) => p.length))).toBeLessThanOrEqual(1.5 * 1024 * 1024);
+    const parsed = JSON.parse(jsonParts.join('')) as Record<string, number>[];
+    expect(parsed).toHaveLength(40);
+    expect(parsed[0]![header[0]!]).toBe(0);
+    expect(parsed[39]![header[cols - 1]!]).toBe(0);
+
+    // 150 rows x 14,000 cols (~4.2 MB of CSV in <5,000 rows) must also flush into ~1 MiB chunks.
+    const csvTable: Table = { name: 'WideCsv', rows: [header, ...Array.from({ length: 150 }, () => dataRow)], cols };
+    let csvReported = 0;
+    const csvParts = serializeDelimited(csvTable, ',', '\r\n', false, (n) => {
+      csvReported += n;
+    });
+    expect(csvReported).toBe(151);
+    expect(csvParts.length).toBeGreaterThan(3);
+    expect(Math.max(...csvParts.map((p) => p.length))).toBeLessThanOrEqual(1.5 * 1024 * 1024);
+    const csvLines = csvParts.join('').trimEnd().split('\r\n');
+    expect(csvLines).toHaveLength(151);
   });
 });
