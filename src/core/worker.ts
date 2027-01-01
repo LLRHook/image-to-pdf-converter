@@ -98,9 +98,15 @@ function makeContext(): EngineContext {
 
 self.onmessage = async (e: MessageEvent<ToWorker>) => {
   const msg = e.data;
-  if (msg?.type !== 'run' && msg?.type !== 'merge-pdf') return;
+  if (msg?.type !== 'run' && msg?.type !== 'merge-pdf' && msg?.type !== 'scan-pdf') return;
   try {
     const ctx = makeContext();
+    if (msg.type === 'scan-pdf') {
+      const { combineScans } = await import('../engines/scans/combine');
+      const output = await combineScans(msg.job, ctx);
+      post({ type: 'done', result: { output, ext: 'pdf', mime: output.type }, at: now() });
+      return;
+    }
     if (msg.type === 'merge-pdf') {
       const { mergePdfs } = await import('../engines/mupdf/merge');
       const result = await mergePdfs(msg.job.inputs, ctx, {

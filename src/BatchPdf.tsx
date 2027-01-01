@@ -210,7 +210,7 @@ export function BatchPdf({
               One page per image in this order. Multi-frame images can add extra pages.
               <div className="route-note">
                 Processed sequentially in isolated workers on your computer. Transparent areas become white.
-                {lossy && ' Some images will be re-encoded as JPEG and may lose detail.'}
+                {lossy && ' Some images may be re-encoded as JPEG and lose detail.'}
                 {svg && ' SVGs are rendered as pixels and may be resized. Text without a bundled font is skipped.'}
               </div>
             </div>
@@ -251,6 +251,7 @@ export function BatchPdf({
             <div className="route">
               Combined {run.result.imageCount} {run.result.imageCount === 1 ? 'image' : 'images'} into{' '}
               {run.result.pages} {run.result.pages === 1 ? 'page' : 'pages'} · {fmtBytes(run.result.blob.size)} · {paperNames[paper]}
+              {run.result.preservedStreams && ' · Original image data preserved without re-encoding'}
             </div>
             <div className="actions">
               <button type="button" className="primary" onClick={onDownload}>

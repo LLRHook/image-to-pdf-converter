@@ -156,7 +156,10 @@ export interface MergePdfJob {
   maxOutputBytes?: number;
 }
 
-export type ToWorker = { type: 'run'; job: HopJob } | { type: 'merge-pdf'; job: MergePdfJob };
+export type ToWorker =
+  | { type: 'run'; job: HopJob }
+  | { type: 'merge-pdf'; job: MergePdfJob }
+  | { type: 'scan-pdf'; job: MergePdfJob };
 
 export type FromWorker =
   | { type: 'stage'; stage: StageId; at: number }

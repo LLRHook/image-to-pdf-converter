@@ -117,6 +117,56 @@ describe('runImageBatchToPdf sequential execution, bounds and cancellation', () 
     vi.stubGlobal('Worker', realWorker);
   });
 
+  it('keeps eligible print jobs in one worker without making intermediate PDFs', async () => {
+    const events: BatchPdfEvent[] = [];
+    FakeBatchWorker.onSpawn = w => queueMicrotask(() => {
+      const msg = w.posted[0]!;
+      expect(msg.type).toBe('scan-pdf');
+      if (msg.type !== 'scan-pdf') return;
+      expect(msg.job.inputs.map(f => f.size)).toEqual([7, 12]);
+      expect(msg.job.paper).toBe('letter');
+      w.emit({ type: 'progress', value: 0.5, at: 1 });
+      w.emit({ type: 'done', result: { output: new Blob(['scans']), ext: 'pdf', mime: 'application/pdf' }, at: 2 });
+    });
+    const inputs = [img('a', 'a.jpg', 'jpg', 7), img('b', 'b.png', 'png', 12)];
+    const result = await runImageBatchToPdf(inputs, e => events.push(e), { paper: 'letter' }).done;
+    expect(result).toMatchObject({ name: 'images.pdf', pages: 2, imageCount: 2, preservedStreams: true });
+    expect(events.map(e => e.type)).toEqual(['scan-check', 'scan-check', 'done']);
+    expect(FakeBatchWorker.instances).toHaveLength(1);
+    expect(FakeBatchWorker.liveCount).toBe(0);
+  });
+
+  it('reuses every original in order if direct placement declines a batch', async () => {
+    const seen: string[] = [];
+    FakeBatchWorker.onSpawn = w => queueMicrotask(() => {
+      const msg = w.posted[0]!;
+      seen.push(msg.type === 'run' ? msg.job.name : msg.type);
+      if (msg.type === 'scan-pdf') {
+        w.emit({ type: 'error', code: 'unsupported', message: 'profile', at: 1 });
+        return;
+      }
+      w.emit({ type: 'done', result: { output: new Blob(['pages']), ext: 'pdf', mime: 'application/pdf' }, at: 2 });
+    });
+    const result = await runImageBatchToPdf([img('1', 'b.png'), img('2', 'a.png')], () => {}, { paper: 'a4' }).done;
+    expect(seen).toEqual(['scan-pdf', 'b.png', 'a.png', 'merge-pdf']);
+    expect(result.preservedStreams).toBeUndefined();
+    expect(FakeBatchWorker.maxLiveCount).toBe(1);
+    expect(FakeBatchWorker.liveCount).toBe(0);
+  });
+
+  it.each(['cancel', 'error'])('stops on %s during direct placement without retrying', async reason => {
+    const events: BatchPdfEvent[] = [];
+    FakeBatchWorker.onSpawn = w => queueMicrotask(() => {
+      if (reason === 'cancel') handle.cancel();
+      else w.emit({ type: 'error', message: 'write failed', at: 1 });
+    });
+    const handle = runImageBatchToPdf([img('1', 'b.png'), img('2', 'a.png')], e => events.push(e), { paper: 'a4' });
+    await expect(handle.done).rejects.toThrow(reason === 'cancel' ? 'Cancelled' : 'write failed');
+    expect(events.map(e => e.type)).toEqual(['scan-check', reason === 'cancel' ? 'cancelled' : 'error']);
+    expect(FakeBatchWorker.instances).toHaveLength(1);
+    expect(FakeBatchWorker.liveCount).toBe(0);
+  });
+
   it('processes images strictly sequentially (max 1 live worker), preserves order into merge, and cleans up', async () => {
     FakeBatchWorker.onSpawn = (w) => {
       queueMicrotask(() => {

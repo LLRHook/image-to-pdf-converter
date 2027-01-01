@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light">
+<title>Print tray · Images to PDF</title>
+<style>/* TRAY_STYLES */</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg aria-hidden="true" width="32" height="34" viewBox="0 0 32 34">
+    <path d="M11 1h19v25H11z" fill="#e05625"/><path d="M6 5h19v25H6z" fill="#f1c374" stroke="#faf9f4" stroke-width="2"/>
+    <path d="M1 9h19v24H1z" fill="#213c32" stroke="#faf9f4" stroke-width="2"/><path d="M6 16h9M6 20h9M6 24h5" stroke="white" stroke-width="1.5"/>
+  </svg><h1>Print tray</h1></div>
+  <span class="descriptor">Images to PDF</span>
+  <span class="offline">On this device</span>
+</header>
+<main>
+  <div id="info"><span id="status" role="status">Preparing example pages…</span>
+    <button hidden id="cancel">Cancel</button>
+    <a hidden id="again" href="#">Download again</a>
+  </div>
+  <div id="error" hidden role="alert"></div>
+  <div class="work">
+    <section class="tools" aria-labelledby="order">
+      <div class="head">
+        <div><small id="source">EXAMPLE</small><h2 id="order">Page order</h2></div>
+        <button id="choose" class="add" disabled>Choose scans</button>
+        <input type="file" id="picker" aria-label="Select JPEG or PNG scans" hidden accept="image/png,image/jpeg,.jpg,.jpeg,.png" multiple>
+      </div>
+      <p id="prompt">Choose your own images to replace these sample sheets.</p>
+      <ol id="list"></ol>
+      <div class="actions">
+        <button id="up" aria-label="Move selected page up" disabled>↑ Up</button>
+        <button id="down" aria-label="Move selected page down" disabled>↓ Down</button>
+        <button id="rotate" aria-label="Rotate selected page clockwise" disabled>↻ Rotate</button>
+        <button id="remove" aria-label="Remove selected page" disabled>Remove</button>
+      </div>
+      <fieldset>
+        <legend>Paper size</legend>
+        <div class="options">
+          <label><input type="radio" name="paper" value="a4" checked><span>A4</span><small>210 × 297 mm</small></label>
+          <label><input type="radio" name="paper" value="letter"><span>US Letter</span><small>8.5 × 11 in</small></label>
+        </div>
+      </fieldset>
+      <button id="save" disabled>Preparing pages…</button>
+      <div class="minor"><span>At least ¼ inch on each side</span><button id="clear" disabled>Clear tray</button></div>
+    </section>
+    <section class="preview" aria-labelledby="proof">
+      <div class="preview-bar"><h2 id="proof">Sheet preview</h2><span id="size"></span></div>
+      <div id="stage">
+        <div id="paper" hidden><img id="image" alt=""></div>
+        <p id="empty">Preparing pages…</p>
+      </div>
+      <div class="preview-bar"><span id="number"></span><span id="mode"></span></div>
+    </section>
+  </div>
+  <details>
+    <summary>File limits and print quality</summary>
+    <p>Use up to 100 still JPEG or PNG images totaling 256 MiB. Each image can have up to 24 megapixels, 16,384 pixels per side and 32 MiB. Prepared images also have a combined 256 MiB limit. Try fewer pages if your browser runs low on memory.</p>
+    <p>Direct placement keeps compatible JPEG or PNG image data unchanged. Other photos use the pixels your browser decodes, with transparency against white. Browsers without offscreen drawing support direct placement only. Color can change. Output may be larger than the originals. Use the full converter for other formats or multi-frame images.</p>
+    <p>Each sheet turns to fit its image. The gray guide around the preview does not print. No files leave this page. Closing the tab discards the tray. Your original images stay untouched.</p>
+  </details>
+</main>
+<script id="engine" type="text/plain">/* TRAY_WORKER */</script>
+<script>/* TRAY_APP */</script>
+</body>
+</html>

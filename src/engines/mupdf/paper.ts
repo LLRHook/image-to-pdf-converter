@@ -1,13 +1,7 @@
 import type { PdfPaper } from '../../core/types';
 import type { Mupdf } from './runtime';
+import { placeOnSheet } from '../../core/sheet';
 
-const POINTS_PER_MM = 72 / 25.4;
-const PAGE_SIZE = {
-  a4: [210 * POINTS_PER_MM, 297 * POINTS_PER_MM],
-  letter: [612, 792],
-} as const;
-
-const MARGIN = 18; // one quarter inch on each side
 type Document = InstanceType<Mupdf['PDFDocument']>;
 type Page = InstanceType<Mupdf['PDFPage']>;
 
@@ -23,14 +17,7 @@ export function fitPage(
   const [x0, y0, x1, y1] = source.getBounds();
   const w = x1 - x0;
   const h = y1 - y0;
-  if (!(w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h))) {
-    throw new Error('This image has invalid page dimensions.');
-  }
-  const [short, long] = PAGE_SIZE[paper];
-  const [width, height] = w > h ? [long, short] : [short, long];
-  const scale = Math.min((width - 2 * MARGIN) / w, (height - 2 * MARGIN) / h);
-  const left = (width - w * scale) / 2;
-  const top = (height - h * scale) / 2;
+  const { width, height, left, top, scale } = placeOnSheet(w, h, paper);
 
   // Convert from source PDF coordinates through MuPDF's top-left page
   // coordinates (including any rotation) and back to bottom-left PDF points.

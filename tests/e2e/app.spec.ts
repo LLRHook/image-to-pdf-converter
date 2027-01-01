@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as mupdf from 'mupdf';
-import { encodePng, solidRaster } from '../../src/engines/magick/test-utils';
+import { zlibSync } from 'fflate';
+import { encodePng, pngFile, solidRaster } from '../../src/engines/magick/test-utils';
 import { CSV, makePng } from './fixtures';
 
 /** Every request the page (and its workers) makes, so privacy can be asserted. */
@@ -401,4 +402,70 @@ test('multi-image cancellation and failure clear stale statuses and keep the edi
   await page.getByRole('button', { name: 'Remove truncated.png' }).click();
   await page.getByRole('button', { name: /^Combine 1 image/ }).click();
   await expect(page.getByRole('button', { name: /^Download valid\.pdf/ })).toBeVisible();
+});
+
+test('direct print preserves filtered scan data and falls back for alpha', async ({ page }) => {
+  await page.goto('/');
+  const input = page.locator('input[type=file]');
+  const network = watchNetwork(page);
+  const image = (name: string, width: number, height: number, value: number) => {
+    const head = new Uint8Array([0, 0, 0, width, 0, 0, 0, height, 8, 0, 0, 0, 0]);
+    const rows = new Uint8Array((width + 1) * height).fill(value);
+    for (let i = 0; i < height; i++) rows[i * (width + 1)] = 0;
+    const data = zlibSync(rows);
+    const buffer = Buffer.from(pngFile([['IHDR', head], ['IDAT', data]]));
+    return { file: { name, buffer, mimeType: 'image/png' }, data };
+  };
+  const tall = image('first.png', 50, 70, 29);
+  const wide = image('second.png', 67, 35, 205);
+  await input.setInputFiles([tall.file, wide.file]);
+  await page.getByRole('radio', { name: 'A4', exact: true }).check();
+  const go = page.getByRole('button', { name: 'Combine 2 images into PDF' });
+  await expect(go).toBeEnabled();
+  await expect(page.locator('.batch-name')).toHaveCount(2);
+  await go.click();
+  const getPdf = async () => {
+    const ready = page.waitForEvent('download');
+    await page.getByRole('button', { name: /Download images\.pdf/ }).click();
+    return readFileSync((await (await ready).path())!);
+  };
+  const pdf = await getPdf();
+  await expect(page.locator('.go')).toContainText('preserved without re-encoding');
+  expect(network.filter(({ url }) => /\.wasm(?:\?|$)/.test(url))).toEqual([]);
+  expect(pdf.includes(tall.data)).toBe(true);
+  expect(pdf.includes(wide.data)).toBe(true);
+  const doc = mupdf.Document.openDocument(pdf, 'application/pdf');
+  try {
+    expect(doc.countPages()).toBe(2);
+    for (const [i, expected] of [29, 205].entries()) {
+      const p = doc.loadPage(i);
+      const pix = p.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceGray, false);
+      try {
+        expect(p.getBounds().slice(2).map(Math.round)).toEqual(i ? [842, 595] : [595, 842]);
+        expect(pix.getPixels()[300 * pix.getWidth() + 300]).toBe(expected);
+      } finally {
+        pix.destroy();
+        p.destroy();
+      }
+    }
+  } finally {
+    doc.destroy();
+  }
+  await page.getByRole('button', { name: 'Edit order' }).click();
+  await page.getByRole('button', { name: 'Remove second.png' }).click();
+  const choose = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'Add images' }).click();
+  await (await choose).setFiles({
+    name: 'alpha.png', mimeType: 'image/png',
+    buffer: Buffer.from(encodePng(solidRaster(50, 32, [200, 0, 0, 150]))),
+  });
+  await go.click();
+  const second = mupdf.Document.openDocument(await getPdf(), 'application/pdf');
+  try {
+    expect(second.countPages()).toBe(2);
+    await expect(page.locator('.go')).not.toContainText('preserved without re-encoding');
+  } finally {
+    second.destroy();
+  }
+  expect(network.filter(r => r.method !== 'GET' || r.hasBody)).toEqual([]);
 });

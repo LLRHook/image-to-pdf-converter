@@ -1,7 +1,9 @@
 /**
  * Ordered multi-image -> ONE PDF pipeline.
  *
- * Processes images strictly sequentially through the existing per-hop worker
+ * Multi-image A4 and Letter jobs first try placing compatible compressed
+ * streams into the PDF in one job-scoped worker. The regular path processes
+ * images strictly sequentially through the existing per-hop worker
  * runner (`runRoute`, so every image gets a fresh network-jailed worker that
  * terminates immediately afterwards), then combines the resulting single-image
  * PDFs in exact order inside one fresh MuPDF merge worker (`worker.ts`).
@@ -13,7 +15,7 @@ import { FORMATS, formatInfo, outputName, type FormatId } from './formats';
 import { routesFrom } from './registry';
 import { runRoute, spawnEngineWorker, type RunHandle } from './runner';
 import { fmtBytes } from './structure/util';
-import type { FromWorker, PdfPaper, ToWorker } from './types';
+import { EngineUnsupportedError, type FromWorker, type PdfPaper, type ToWorker } from './types';
 
 export const BATCH_PDF_LIMITS = {
   /** Maximum number of images combined in one PDF batch. */
@@ -47,10 +49,12 @@ export interface BatchPdfResult {
   mime: string;
   ext: 'pdf';
   imageCount: number;
+  preservedStreams?: boolean;
   pages: number;
 }
 
 export type BatchPdfEvent =
+  | { type: 'scan-check'; value: number; at: number }
   | { type: 'item-start'; index: number; total: number; name: string; at: number }
   | { type: 'item-asset'; index: number; loaded: number; total: number | null; at: number }
   | { type: 'item-done'; index: number; total: number; size: number; at: number }
@@ -144,13 +148,13 @@ export function runImageBatchToPdf(
   let cancelMerge: (() => void) | null = null;
   const pdfs: Blob[] = [];
 
-  const mergeInWorker = (inputs: Blob[]): Promise<{ blob: Blob; pages: number }> =>
+  const mergeInWorker = (inputs: Blob[], direct = false): Promise<{ blob: Blob; pages: number }> =>
     new Promise((resolve, reject) => {
       if (cancelled) {
         reject(new Error('Cancelled'));
         return;
       }
-      const w = spawnEngineWorker('engine:mupdf-merge');
+      const w = spawnEngineWorker(direct ? 'engine:scans' : 'engine:mupdf-merge');
       let ended = false;
       let pages = inputs.length;
       const finish = () => {
@@ -163,7 +167,8 @@ export function runImageBatchToPdf(
         finish();
         reject(new Error('Cancelled'));
       };
-      onEvent({ type: 'merge-start', total: inputs.length, at: now() });
+      if (direct) onEvent({ type: 'scan-check', value: 0, at: now() });
+      else onEvent({ type: 'merge-start', total: inputs.length, at: now() });
       if (cancelled) return;
       w.onmessage = (e: MessageEvent<FromWorker>) => {
         if (ended || cancelled) return;
@@ -173,11 +178,11 @@ export function runImageBatchToPdf(
           resolve({ blob: m.result.output, pages });
         } else if (m.type === 'error') {
           finish();
-          reject(new Error(m.message));
+          reject(direct && m.code === 'unsupported' ? new EngineUnsupportedError(m.message) : new Error(m.message));
         } else if (m.type === 'asset') {
           onEvent({ type: 'merge-asset', loaded: m.loaded, total: m.total, at: m.at });
         } else if (m.type === 'progress') {
-          onEvent({ type: 'merge-progress', value: m.value, at: m.at });
+          onEvent({ type: direct ? 'scan-check' : 'merge-progress', value: m.value, at: m.at });
         } else if (m.type === 'facts' && m.facts.kind === 'pages') {
           pages = m.facts.pages;
         }
@@ -193,12 +198,12 @@ export function runImageBatchToPdf(
         reject(new Error('PDF merge message could not be transferred'));
       };
       const msg: ToWorker = {
-        type: 'merge-pdf',
+        type: direct ? 'scan-pdf' : 'merge-pdf',
         job: { inputs, paper, maxPages: lim.maxTotalPages, maxOutputBytes: lim.maxIntermediateBytes },
       };
       try {
-        // postMessage takes a structured clone synchronously. Only the worker
-        // needs these blobs while it grafts pages and serializes the result.
+        // postMessage takes a structured clone synchronously. The original
+        // image snapshot stays available for an unsupported scan fallback.
         w.postMessage(msg);
         inputs.length = 0;
       } catch (err) {
@@ -214,6 +219,45 @@ export function runImageBatchToPdf(
       settled = true;
       onEvent({ type: 'error', message: validationError, at: now() });
       throw new Error(validationError);
+    }
+
+    const pdfMime = formatInfo('pdf').mime;
+    const outName =
+      options.outputFileName ?? (snapshot.length === 1 ? outputName(snapshot[0]!.name, 'pdf') : 'images.pdf');
+
+    function finish(blob: Blob, pages: number, direct = false): BatchPdfResult {
+      const result: BatchPdfResult = {
+        blob,
+        name: outName,
+        format: 'pdf',
+        mime: pdfMime,
+        ext: 'pdf',
+        imageCount: snapshot.length,
+        ...(direct && { preservedStreams: true }),
+        pages,
+      };
+      settled = true;
+      onEvent({ type: 'done', result, at: now() });
+      return result;
+    }
+
+    if (paper !== 'original' && snapshot.length > 1 && snapshot.length <= lim.maxTotalPages &&
+        snapshot.every(({ format }) => format === 'jpg' || format === 'png')) {
+      try {
+        const combined = await mergeInWorker(snapshot.map(item => item.file), true);
+        if (cancelled) throw new Error('Cancelled');
+        return finish(combined.blob, combined.pages, true);
+      } catch (err) {
+        if (cancelled) throw err;
+        if (!(err instanceof EngineUnsupportedError)) {
+          const message = err instanceof Error ? err.message : String(err);
+          settled = true;
+          onEvent({ type: 'error', message, at: now() });
+          throw err;
+        }
+        // A profile, alpha channel, orientation, unsupported decoder or
+        // other special case needs the original per-file conversion route.
+      }
     }
 
     let intermediateBytes = 0;
@@ -288,10 +332,6 @@ export function runImageBatchToPdf(
 
     if (cancelled) throw new Error('Cancelled');
 
-    const pdfMime = formatInfo('pdf').mime;
-    const outName =
-      options.outputFileName ?? (snapshot.length === 1 ? outputName(snapshot[0]!.name, 'pdf') : 'images.pdf');
-
     let finalBlob: Blob;
     let pages: number;
     if (pdfs.length === 1 && paper === 'original') {
@@ -315,18 +355,7 @@ export function runImageBatchToPdf(
       pages = merged.pages;
     }
 
-    const result: BatchPdfResult = {
-      blob: finalBlob,
-      name: outName,
-      format: 'pdf',
-      mime: pdfMime,
-      ext: 'pdf',
-      imageCount: snapshot.length,
-      pages,
-    };
-    settled = true;
-    onEvent({ type: 'done', result, at: now() });
-    return result;
+    return finish(finalBlob, pages);
   })();
 
   return {

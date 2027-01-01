@@ -416,6 +416,14 @@ export default function App() {
         if (batchRunSeq.current !== seq) return;
         const stagesTotal = total > 1 || paper !== 'original' ? total + 1 : 1;
         switch (ev.type) {
+          case 'scan-check':
+            setBatchRun({
+              phase: 'running',
+              progress: null,
+              statusText: `Checking for direct placement · ${Math.round(ev.value * total)} of ${total} images`,
+              result: null,
+            });
+            break;
           case 'item-start':
             setBatch((prev) =>
               prev ? prev.map((it, idx) => (idx === ev.index ? { ...it, status: 'active' } : it)) : prev,
@@ -480,6 +488,7 @@ export default function App() {
             break;
           case 'done':
             batchHandle.current = null;
+            if (ev.result.preservedStreams) setBatch(prev => prev?.map(it => ({ ...it, status: 'done' })) ?? null);
             setBatchRun({
               phase: 'done',
               progress: 1,
@@ -757,6 +766,7 @@ export default function App() {
           Free and open source (GPL-3.0). Built on ImageMagick, MuPDF, resvg, pandoc, Typst, SheetJS, Mediabunny
           and FFmpeg.
         </span>
+        {import.meta.env.PROD && <a href="./print-tray.html" download>Download Print tray for offline use</a>}
         <a href="https://github.com/LLRHook/image-to-pdf-converter" rel="noreferrer noopener">
           Source code
         </a>

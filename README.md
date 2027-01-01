@@ -15,6 +15,20 @@ assembled.
 
 One image is converted at a time. A batch accepts up to 100 images and 256 MiB of input, with a 512 MiB limit on intermediate PDFs and 500 pages in the result. A device can run out of memory below those limits. Split a large job into smaller batches if that happens. Unsupported files can be removed without rebuilding the list.
 
+### Direct placement
+
+For a group of at least two JPEG or PNG files on A4 or US Letter, the app first checks if it can keep the original compressed image data. It validates each image in a single worker, then writes one PDF without loading either conversion library. This can make a larger PDF because it preserves the original data. The result tells you when this worked.
+
+This path handles plain baseline JFIF photos and non-interlaced 8-bit grayscale or RGB PNGs, up to 24 megapixels, 16,384 pixels per side and 32 MiB per file. If any image needs extra handling such as a profile, transparency or an EXIF tag, the entire queue uses the full image and PDF engines. Image size mode and single images still use their usual paths.
+
+### Print tray
+
+Choose **Download Print tray for offline use** at the bottom of the production site. Or run `npm run build:tray` after `npm ci` and open `dist/print-tray.html`. The standalone page works from a local file without a server. Run `npm run test:tray` with Playwright Chromium installed for an offline smoke test.
+
+Try the three printable garden forms. Change their order or rotate a sheet, choose A4 or Letter, then save. **Choose scans** replaces the forms with your own still PNG or JPEG files. If a file fails, the previous tray remains intact. Rotation changes the PDF page without recompressing the photo. The download contains the image content and omits source filenames.
+
+The standalone version uses the per-image limits above with up to 100 files and 256 MiB each for the entire input and prepared image data. For formats within this scope that cannot use direct placement, it compresses browser-decoded RGB pixels against white. Color can change, and the file can grow. This requires offscreen canvas support. Browsers without it support the forms and direct placement. Use the full app for larger images or multi-frame formats.
+
 ## Privacy model
 
 Nothing you convert leaves your device, and nothing is kept.
