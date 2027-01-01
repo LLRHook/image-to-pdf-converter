@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import type { PdfPaper } from './core/types';
 import { formatInfo, type FormatId } from './core/formats';
 import { BATCH_PDF_LIMITS, canConvertImageToPdf, type BatchPdfResult } from './core/imageBatchPdf';
 import { routesFrom } from './core/registry';
@@ -32,12 +34,14 @@ interface BatchPdfProps {
   onRemove: (id: string) => void;
   onRemoveUnsupported: () => void;
   onAdd: () => void;
-  onStart: () => void;
+  onStart: (paper: PdfPaper) => void;
   onCancel: () => void;
   onDownload: () => void;
   onEditAgain: () => void;
   onClear: () => void;
 }
+
+const paperNames = { original: 'Image size', letter: 'US Letter', a4: 'A4' } as const;
 
 export function BatchPdf({
   items,
@@ -55,6 +59,7 @@ export function BatchPdf({
   onEditAgain,
   onClear,
 }: BatchPdfProps) {
+  const [paper, setPaper] = useState<PdfPaper>('original');
   const running = run.phase === 'running';
   const inspectingAny = items.some((it) => it.inspecting);
   const unsupportedCount = items.filter((it) => !it.inspecting && !canConvertImageToPdf(it.format)).length;
@@ -174,6 +179,32 @@ export function BatchPdf({
         </ol>
 
         {run.phase === 'idle' && (
+          <fieldset className="batch-paper" aria-describedby="paper-hint">
+            <legend className="fam-label">Page size</legend>
+            <div className="paper-choices">
+              {(['original', 'letter', 'a4'] as const).map((value) => (
+                <label key={value}>
+                  <input
+                    type="radio"
+                    name="paper"
+                    value={value}
+                    checked={paper === value}
+                    onChange={() => setPaper(value)}
+                  />
+                  {paperNames[value]}
+                </label>
+              ))}
+            </div>
+            <p className="route-note" id="paper-hint">
+              {paper === 'original'
+                ? 'Each page matches its image. Choose a paper size for printing.'
+                : (paper === 'a4' ? '210 × 297 mm' : '8.5 × 11 in') +
+                  ' · Each image fits without cropping, with at least ¼ in of margin. Wide images use landscape pages.'}
+            </p>
+          </fieldset>
+        )}
+
+        {run.phase === 'idle' && (
           <div className="go">
             <div className="route">
               One page per image in this order. Multi-frame images can add extra pages.
@@ -183,7 +214,7 @@ export function BatchPdf({
                 {svg && ' SVGs are rendered as pixels and may be resized. Text without a bundled font is skipped.'}
               </div>
             </div>
-            <button type="button" className="primary" onClick={onStart} disabled={!canConvert}>
+            <button type="button" className="primary" onClick={() => onStart(paper)} disabled={!canConvert}>
               {inspectingAny && !validationError
                 ? 'Checking formats…'
                 : `Combine ${items.length} ${items.length === 1 ? 'image' : 'images'} into PDF`}
@@ -219,7 +250,7 @@ export function BatchPdf({
           <div className="go">
             <div className="route">
               Combined {run.result.imageCount} {run.result.imageCount === 1 ? 'image' : 'images'} into{' '}
-              {run.result.pages} {run.result.pages === 1 ? 'page' : 'pages'} · {fmtBytes(run.result.blob.size)}
+              {run.result.pages} {run.result.pages === 1 ? 'page' : 'pages'} · {fmtBytes(run.result.blob.size)} · {paperNames[paper]}
             </div>
             <div className="actions">
               <button type="button" className="primary" onClick={onDownload}>

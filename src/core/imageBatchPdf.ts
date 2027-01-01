@@ -13,7 +13,7 @@ import { FORMATS, formatInfo, outputName, type FormatId } from './formats';
 import { routesFrom } from './registry';
 import { runRoute, spawnEngineWorker, type RunHandle } from './runner';
 import { fmtBytes } from './structure/util';
-import type { FromWorker, ToWorker } from './types';
+import type { FromWorker, PdfPaper, ToWorker } from './types';
 
 export const BATCH_PDF_LIMITS = {
   /** Maximum number of images combined in one PDF batch. */
@@ -132,10 +132,12 @@ export function runImageBatchToPdf(
   onEvent: (e: BatchPdfEvent) => void,
   options: {
     outputFileName?: string;
+    paper?: PdfPaper;
     limits?: Partial<BatchPdfLimits>;
   } = {},
 ): BatchPdfHandle {
   const lim = { ...BATCH_PDF_LIMITS, ...options.limits };
+  const paper = options.paper ?? 'original';
   let cancelled = false;
   let settled = false;
   let activeRun: RunHandle | null = null;
@@ -192,7 +194,7 @@ export function runImageBatchToPdf(
       };
       const msg: ToWorker = {
         type: 'merge-pdf',
-        job: { inputs, maxPages: lim.maxTotalPages, maxOutputBytes: lim.maxIntermediateBytes },
+        job: { inputs, paper, maxPages: lim.maxTotalPages, maxOutputBytes: lim.maxIntermediateBytes },
       };
       try {
         // postMessage takes a structured clone synchronously. Only the worker
@@ -292,7 +294,7 @@ export function runImageBatchToPdf(
 
     let finalBlob: Blob;
     let pages: number;
-    if (pdfs.length === 1) {
+    if (pdfs.length === 1 && paper === 'original') {
       finalBlob = new Blob([pdfs[0]!], { type: pdfMime });
       pages = totalEstimatedPages;
       pdfs.length = 0;

@@ -288,6 +288,57 @@ test('multi-image to one PDF: reorder, remove, add, combine, verify real PDF pag
   await expect(page.locator('.hero')).toBeVisible();
 });
 
+test('mobile print sizes survive editing and change the actual single-sheet download', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  const buffer = Buffer.from(encodePng(solidRaster(40, 80, [30, 200, 40, 255])));
+  await page.locator('input[type=file]').setInputFiles([
+    { name: 'a.png', mimeType: 'image/png', buffer },
+    { name: 'b.png', mimeType: 'image/png', buffer },
+  ]);
+  const paper = (name: string) => page.getByRole('radio', { name, exact: true });
+  await expect(paper('Image size')).toBeChecked();
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const size = await page.getByRole('button', { name: 'Remove b.png' }).boundingBox();
+    expect(size?.height).toBeGreaterThanOrEqual(44);
+    expect(size?.width).toBeGreaterThanOrEqual(40);
+  }
+  await paper('US Letter').check();
+  await page.getByRole('button', { name: 'Remove b.png' }).click();
+
+  const checkDownload = async (width: number, height: number) => {
+    await page.getByRole('button', { name: /^Combine 1 image into PDF/ }).click();
+    const button = page.getByRole('button', { name: /^Download a\.pdf/ });
+    await expect(button).toBeVisible({ timeout: 60_000 });
+    const saved = page.waitForEvent('download');
+    await button.click({ noWaitAfter: true });
+    const download = await saved;
+    const bytes = new Uint8Array(readFileSync((await download.path())!));
+    const pdf = mupdf.Document.openDocument(bytes, 'application/pdf');
+    try {
+      expect(pdf.countPages()).toBe(1);
+      const sheet = pdf.loadPage(0);
+      try {
+        expect(sheet.getBounds().map(Math.round)).toEqual([0, 0, width, height]);
+      } finally {
+        sheet.destroy();
+      }
+    } finally {
+      pdf.destroy();
+    }
+  };
+
+  await expect(paper('US Letter')).toBeChecked();
+  await checkDownload(612, 792);
+  await page.getByRole('button', { name: 'Edit order' }).click();
+  await expect(paper('US Letter')).toBeChecked();
+  await paper('A4').check();
+  await expect(page.locator('#paper-hint')).toContainText('210 × 297 mm');
+  await checkDownload(595, 842);
+});
+
 test('multi-image batch flags unsupported files clearly and lets the user remove them', async ({ page }) => {
   await page.goto('/');
   await page.locator('input[type=file]').setInputFiles([

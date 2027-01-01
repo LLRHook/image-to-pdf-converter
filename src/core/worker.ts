@@ -104,6 +104,7 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
     if (msg.type === 'merge-pdf') {
       const { mergePdfs } = await import('../engines/mupdf/merge');
       const result = await mergePdfs(msg.job.inputs, ctx, {
+        paper: msg.job.paper,
         maxPages: msg.job.maxPages,
         maxOutputBytes: msg.job.maxOutputBytes,
       });

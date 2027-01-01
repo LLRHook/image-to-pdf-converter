@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { BatchPdf, type BatchItemView, type BatchRunState } from './BatchPdf';
 import { FAMILIES, formatFromExtension, formatInfo, type Family, type FormatId } from './core/formats';
 import { findHop, readableFormats, routesFrom } from './core/registry';
+import type { PdfPaper } from './core/types';
 import type { Route } from './core/graph';
 import {
   batchSizeError,
@@ -400,7 +401,7 @@ export default function App() {
     setBatch(next);
   }, [clear, resetBatchRun]);
 
-  const startBatch = useCallback(() => {
+  const startBatch = useCallback((paper: PdfPaper) => {
     if (!batch || batch.length === 0) return;
     const seq = ++batchRunSeq.current;
     releaseDownload();
@@ -413,7 +414,7 @@ export default function App() {
       batch.map((it) => ({ id: it.id, file: it.file, name: it.file.name, format: it.format })),
       (ev) => {
         if (batchRunSeq.current !== seq) return;
-        const stagesTotal = total > 1 ? total + 1 : 1;
+        const stagesTotal = total > 1 || paper !== 'original' ? total + 1 : 1;
         switch (ev.type) {
           case 'item-start':
             setBatch((prev) =>
@@ -453,7 +454,7 @@ export default function App() {
             setBatchRun({
               phase: 'running',
               progress: total / stagesTotal,
-              statusText: `Combining ${ev.total} images into one PDF…`,
+              statusText: `Combining pages…`,
               result: null,
             });
             break;
@@ -463,7 +464,7 @@ export default function App() {
                 ? {
                     ...prev,
                     statusText: ev.loaded === ev.total
-                      ? `Combining ${total} images into one PDF…`
+                      ? `Combining pages…`
                       : `Loading PDF combiner · ${fmtBytes(ev.loaded)}${ev.total ? ` of ${fmtBytes(ev.total)}` : ''}`,
                   }
                 : prev,
@@ -503,6 +504,7 @@ export default function App() {
             break;
         }
       },
+      { paper },
     );
     batchHandle.current = handle;
     handle.done.catch(() => {});

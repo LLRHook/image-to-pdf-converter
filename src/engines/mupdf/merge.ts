@@ -5,11 +5,13 @@
  */
 import { formatInfo } from '../../core/formats';
 import { fmtBytes } from '../../core/structure/util';
-import type { ConvertResult, EngineContext } from '../../core/types';
+import type { ConvertResult, EngineContext, PdfPaper } from '../../core/types';
+import { fitPage } from './paper';
 import { MAX_OUTPUT_BYTES, MAX_PAGES } from './meta';
 import { STORE_FLUSH_INTERVAL, flushStore, loadMupdf, type Mupdf } from './runtime';
 
 export interface MergePdfLimits {
+  paper?: PdfPaper;
   maxPages?: number;
   maxOutputBytes?: number;
 }
@@ -36,6 +38,7 @@ export async function mergePdfs(
   limits: MergePdfLimits = {},
 ): Promise<MergePdfResult> {
   if (inputs.length === 0) throw userError('No pages were provided to combine into a PDF.');
+  const paper = limits.paper ?? 'original';
   const maxPages = limits.maxPages ?? MAX_PAGES;
   const maxOutputBytes = limits.maxOutputBytes ?? MAX_OUTPUT_BYTES;
 
@@ -60,7 +63,7 @@ export async function mergePdfs(
         src = mupdf.Document.openDocument(bytes, 'application/pdf');
         bytes = null;
         if (!src.isPDF()) throw userError(`Image ${i + 1} did not produce a valid PDF.`);
-        const srcPdf = src.asPDF()!;
+        const srcPdf: InstanceType<Mupdf['PDFDocument']> = src.asPDF()!;
         const count = srcPdf.countPages();
         if (count < 1) throw userError(`Image ${i + 1} produced a PDF with no pages.`);
         if (totalPages + count > maxPages) {
@@ -69,17 +72,23 @@ export async function mergePdfs(
           );
         }
         for (let p = 0; p < count; p++) {
-          if (firstWidth === undefined) {
+          out.graftPage(-1, srcPdf, p);
+          if (paper !== 'original' || firstWidth === undefined) {
             const page = srcPdf.loadPage(p);
             try {
-              const [x0, y0, x1, y1] = page.getBounds();
-              firstWidth = Math.round(x1 - x0);
-              firstHeight = Math.round(y1 - y0);
+              if (paper === 'original') {
+                const [x0, y0, x1, y1] = page.getBounds();
+                firstWidth = Math.round(x1 - x0);
+                firstHeight = Math.round(y1 - y0);
+              } else {
+                const size = fitPage(mupdf, out, totalPages, page, paper);
+                firstWidth ??= Math.round(size.width);
+                firstHeight ??= Math.round(size.height);
+              }
             } finally {
               page.destroy();
             }
           }
-          out.graftPage(-1, srcPdf, p);
           totalPages++;
         }
       } finally {

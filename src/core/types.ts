@@ -147,8 +147,11 @@ export interface HopJob {
   options: Record<string, unknown>;
 }
 
+export type PdfPaper = 'original' | 'letter' | 'a4';
+
 export interface MergePdfJob {
   inputs: Blob[];
+  paper?: PdfPaper;
   maxPages?: number;
   maxOutputBytes?: number;
 }

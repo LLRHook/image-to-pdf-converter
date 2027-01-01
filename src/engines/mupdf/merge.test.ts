@@ -122,6 +122,95 @@ describe('mergePdfs (multi-image -> one PDF)', () => {
     }
   });
 
+  it.each([
+    ['letter', 612, 792],
+    ['a4', 595, 842],
+  ] as const)('fits mixed orientations on %s sheets without clipping the edges', async (paper, width, height) => {
+    const tall = await imageToPdfBlob(50, 100, [180, 30, 60, 255], 'slip.png');
+    const wide = await imageToPdfBlob(100, 50, [30, 60, 180, 255], 'wide.png');
+    const ctx = testContext();
+    const merged = await mergePdfs([tall, wide], ctx, { paper });
+    const bytes = await bytesOf(merged.output);
+    expect(ctx.factsSeen[0]).toEqual({ kind: 'pages', pages: 2, width, height });
+    expect(inspectMergedPdf(bytes)).toEqual([
+      { width, height, centerRgb: [180, 30, 60] },
+      { width: height, height: width, centerRgb: [30, 60, 180] },
+    ]);
+    const doc = mupdf.Document.openDocument(bytes, 'application/pdf');
+    try {
+      for (const index of [0, 1]) {
+        const page = doc.loadPage(index);
+        const pix = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false);
+        try {
+          const color = (x: number, y: number) => {
+            const offset = 3 * (y * pix.getWidth() + x);
+            return Array.from(pix.getPixels().slice(offset, offset + 3));
+          };
+          const mid = Math.floor(width / 2);
+          const along = (n: number) => index === 0 ? color(mid, n) : color(n, mid);
+          const cross = (n: number) => index === 0 ? color(n, 100) : color(100, n);
+          const fill = index === 0 ? [180, 30, 60] : [30, 60, 180];
+          for (const x of [12, height - 12]) expect(along(x)).toEqual([255, 255, 255]);
+          for (const x of [21, height - 21]) expect(along(x)).toEqual(fill);
+          const half = Math.floor((height - 36) / 4);
+          expect(cross(mid - half - 4)).toEqual([255, 255, 255]);
+          expect(cross(mid - half + 4)).toEqual(fill);
+          expect(cross(mid + half - 4)).toEqual(fill);
+          expect(cross(mid + half + 4)).toEqual([255, 255, 255]);
+        } finally {
+          pix.destroy();
+          page.destroy();
+        }
+      }
+    } finally {
+      doc.destroy();
+    }
+  });
+
+  it('carries both content streams, offsets and a rotated crop onto the new sheet', async () => {
+    const original = new mupdf.PDFDocument();
+    const pg = original.addPage([10, 20, 80, 140], 90, {}, '1 0 0 rg 10 20 70 120 re f');
+    const red = pg.get('Contents');
+    const blue = original.addStream('0 0 1 rg 10 20 70 60 re f', {});
+    pg.put('Contents', [red, blue]).destroy();
+    pg.put('CropBox', [20, 30, 70, 130]).destroy();
+    original.insertPage(-1, pg);
+    const buf = original.saveToBuffer('compress');
+    const input = blobOf(buf.asUint8Array().slice(), 'application/pdf');
+    buf.destroy();
+    red.destroy();
+    blue.destroy();
+    pg.destroy();
+    original.destroy();
+    const merged = await mergePdfs([input], testContext(), { paper: 'letter' });
+    const doc = mupdf.Document.openDocument(await bytesOf(merged.output), 'application/pdf');
+    const page = doc.loadPage(0);
+    const pix = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false);
+    try {
+      expect(page.getBounds()).toEqual([0, 0, 792, 612]);
+      const pixel = (x: number, y: number) => Array.from(pix.getPixels().slice(3 * (y * 792 + x), 3 * (y * 792 + x + 1)));
+      expect(pixel(50, 306)).toEqual([0, 0, 255]);
+      expect(pixel(740, 306)).toEqual([255, 0, 0]);
+      expect(pixel(1, 306)).toEqual([255, 255, 255]);
+      expect(pixel(390, 104)).toEqual([255, 255, 255]);
+    } finally {
+      pix.destroy();
+      page.destroy();
+      doc.destroy();
+    }
+  });
+
+  it('applies the same limits to a single print-sized document with multiple pages', async () => {
+    const input = await imageToPdfBlob(120, 120, [180, 30, 60, 255], 'card.png');
+    const pair = await mergePdfs([input, input], testContext());
+    const source = blobOf(await bytesOf(pair.output), 'application/pdf');
+    const merged = await mergePdfs([source], testContext(), { paper: 'letter' });
+    expect(merged.pages).toBe(2);
+    expect(inspectMergedPdf(await bytesOf(merged.output)).map(p => p.width)).toEqual([612, 612]);
+    await expect(mergePdfs([source], testContext(), { paper: 'a4', maxPages: 1 })).rejects.toThrow(/limit 1/);
+    await expect(mergePdfs([input], testContext(), { paper: 'a4', maxOutputBytes: 64 })).rejects.toThrow(/exceeds/);
+  });
+
   it('enforces maxPages and maxOutputBytes limits and rejects empty or invalid inputs', async () => {
     const p1 = await imageToPdfBlob(40, 40, [200, 10, 10, 255], 'a.png');
     const p2 = await imageToPdfBlob(40, 40, [10, 200, 10, 255], 'b.png');

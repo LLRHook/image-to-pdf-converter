@@ -168,6 +168,21 @@ describe('runImageBatchToPdf sequential execution, bounds and cancellation', () 
     expect(events.at(-1)?.type).toBe('done');
   });
 
+  it('uses the PDF worker to size a single scan after the other scans are removed', async () => {
+    FakeBatchWorker.onSpawn = (worker) => {
+      queueMicrotask(() => {
+        worker.emit({ type: 'done', result: { output: new Blob(['scan']), ext: 'pdf', mime: 'application/pdf' }, at: 1 });
+      });
+    };
+    const handle = runImageBatchToPdf([img('1', 'slip.png')], () => {}, { paper: 'letter' });
+    const result = await handle.done;
+    expect(FakeBatchWorker.instances).toHaveLength(2);
+    expect(FakeBatchWorker.instances[1]!.posted[0]).toMatchObject({ type: 'merge-pdf', job: { paper: 'letter' } });
+    expect(FakeBatchWorker.liveCount).toBe(0);
+    expect(result.name).toBe('slip.pdf');
+    expect(result.pages).toBe(1);
+  });
+
   it('single-image batch skips the MuPDF merge worker', async () => {
     FakeBatchWorker.onSpawn = (w) => {
       queueMicrotask(() => {
